@@ -1,0 +1,86 @@
+name: "RiskMap PR Triage"
+description: "Turn large pull requests into a guided reading order, change-propagation Mermaid map, and explainable risk & AI-smell triage."
+branding:
+  icon: "map"
+  color: "rose"
+
+inputs:
+  github-token:
+    description: "GitHub token with pull-requests: write permission"
+    required: true
+    default: ${{ github.token }}
+  version:
+    description: "RiskMap release version tag (e.g. v0.1.0 or latest)"
+    required: false
+    default: "latest"
+  base:
+    description: "Base git ref for the PR diff"
+    required: false
+    default: ""
+  head:
+    description: "Head git ref for the PR diff"
+    required: false
+    default: ""
+  config:
+    description: "Optional path to .riskmap.toml"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download RiskMap binary
+      shell: bash
+      run: |
+        set -euo pipefail
+        OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+        ARCH=$(uname -m)
+        case "${OS}-${ARCH}" in
+          linux-x86_64)  TARGET="x86_64-unknown-linux-gnu" ;;
+          linux-aarch64) TARGET="aarch64-unknown-linux-gnu" ;;
+          darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
+          darwin-arm64)  TARGET="aarch64-apple-darwin" ;;
+          *) echo "Unsupported platform: ${OS}-${ARCH}" >&2; exit 1 ;;
+        esac
+
+        REPO="${GITHUB_ACTION_REPOSITORY:-riskmap/riskmap}"
+        VER="${{ inputs.version }}"
+        if [ "$VER" = "latest" ]; then
+          URL="https://github.com/${REPO}/releases/latest/download/riskmap-${TARGET}.tar.gz"
+        else
+          URL="https://github.com/${REPO}/releases/download/${VER}/riskmap-${TARGET}.tar.gz"
+        fi
+
+        TMPDIR=$(mktemp -d)
+        curl -fsSL "$URL" | tar -xz -C "$TMPDIR"
+        BIN=$(find "$TMPDIR" -type f -name riskmap | head -n 1)
+        chmod +x "$BIN"
+        echo "RISKMAP_BIN=$BIN" >> "$GITHUB_ENV"
+
+    - name: Run RiskMap triage & upsert PR comment
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        BASE="${{ inputs.base }}"
+        HEAD="${{ inputs.head }}"
+        if [ -z "$BASE" ]; then
+          BASE="${{ github.event.pull_request.base.sha }}"
+        fi
+        if [ -z "$HEAD" ]; then
+          HEAD="${{ github.event.pull_request.head.sha }}"
+        fi
+
+        ARGS=(
+          comment
+          --repo "${{ github.repository }}"
+          --pr "${{ github.event.pull_request.number }}"
+          --base "$BASE"
+          --head "$HEAD"
+        )
+        if [ -n "${{ inputs.config }}" ]; then
+          ARGS+=(--config "${{ inputs.config }}")
+        fi
+
+        "$RISKMAP_BIN" "${ARGS[@]}"
