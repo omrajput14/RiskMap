@@ -123,7 +123,7 @@ That sample was recorded on an earlier build where test files were included in s
 ```yaml
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
-- uses: omrajput14/readfirst@v1.0.0
+- uses: omrajput14/readfirst@v1.0.1
   with:
     github-token: ${{ secrets.GITHUB_TOKEN }}
     check-run: "true"
