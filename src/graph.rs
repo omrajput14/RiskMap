@@ -30,8 +30,14 @@ impl DependencyGraph {
         }
 
         let file_set: HashSet<&str> = sorted_files.iter().map(|s| s.as_str()).collect();
+        let mut by_basename: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut go_dir_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in &sorted_files {
+            let basename = path
+                .rsplit_once('/')
+                .map(|(_, b)| b)
+                .unwrap_or(path.as_str());
+            by_basename.entry(basename).or_default().push(path.as_str());
             if path.ends_with(".go") {
                 let dir = parent_dir(path);
                 go_dir_index.entry(dir).or_default().push((*path).clone());
@@ -47,14 +53,8 @@ impl DependencyGraph {
                 continue;
             };
             for raw in raw_imports {
-                let targets = resolve_import(
-                    lang,
-                    from_path,
-                    raw,
-                    &file_set,
-                    &sorted_files,
-                    &go_dir_index,
-                );
+                let targets =
+                    resolve_import(lang, from_path, raw, &file_set, &by_basename, &go_dir_index);
                 for target in targets {
                     if target == *from_path {
                         continue;
@@ -245,7 +245,7 @@ fn resolve_import(
     from_path: &str,
     raw: &str,
     file_set: &HashSet<&str>,
-    sorted_files: &[&String],
+    by_basename: &HashMap<&str, Vec<&str>>,
     go_dir_index: &BTreeMap<String, Vec<String>>,
 ) -> Vec<String> {
     let base_dir = parent_dir(from_path);
@@ -256,8 +256,8 @@ fn resolve_import(
         Language::Rust => resolve_rust_import(from_path, &base_dir, raw, file_set),
         Language::Python => resolve_python_import(&base_dir, raw, file_set),
         Language::Go => resolve_go_import(raw, go_dir_index),
-        Language::Java => resolve_java_import(raw, sorted_files),
-        Language::Cpp => resolve_cpp_import(&base_dir, raw, file_set, sorted_files),
+        Language::Java => resolve_java_import(raw, by_basename),
+        Language::Cpp => resolve_cpp_import(&base_dir, raw, file_set, by_basename),
         Language::Ruby => resolve_ruby_import(&base_dir, raw, file_set),
     }
 }
@@ -442,24 +442,30 @@ fn resolve_go_import(raw: &str, go_dir_index: &BTreeMap<String, Vec<String>>) ->
     Vec::new()
 }
 
-fn resolve_java_import(raw: &str, sorted_files: &[&String]) -> Vec<String> {
+fn resolve_java_import(raw: &str, by_basename: &HashMap<&str, Vec<&str>>) -> Vec<String> {
     let clean = raw.trim().trim_end_matches(".*");
     let segs: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
     if segs.is_empty() {
         return Vec::new();
     }
+    let full_name = format!("{}.java", segs[segs.len() - 1]);
     let full_suffix = format!("{}.java", segs.join("/"));
-    for f in sorted_files {
-        if f.ends_with(&full_suffix) {
-            return vec![(*f).clone()];
+    if let Some(candidates) = by_basename.get(full_name.as_str()) {
+        for f in candidates {
+            if f.ends_with(&full_suffix) {
+                return vec![(*f).to_string()];
+            }
         }
     }
     // Static import fallback: `com.acme.Auth.verify` -> `com/acme/Auth.java`
     if segs.len() >= 2 {
+        let parent_name = format!("{}.java", segs[segs.len() - 2]);
         let parent_suffix = format!("{}.java", segs[..segs.len() - 1].join("/"));
-        for f in sorted_files {
-            if f.ends_with(&parent_suffix) {
-                return vec![(*f).clone()];
+        if let Some(candidates) = by_basename.get(parent_name.as_str()) {
+            for f in candidates {
+                if f.ends_with(&parent_suffix) {
+                    return vec![(*f).to_string()];
+                }
             }
         }
     }
@@ -470,7 +476,7 @@ fn resolve_cpp_import(
     base_dir: &str,
     raw: &str,
     file_set: &HashSet<&str>,
-    sorted_files: &[&String],
+    by_basename: &HashMap<&str, Vec<&str>>,
 ) -> Vec<String> {
     let rel = normalize_join(base_dir, raw);
     if file_set.contains(rel.as_str()) {
@@ -483,9 +489,12 @@ fn resolve_cpp_import(
         }
     }
     let suffix = raw.trim_start_matches("./");
-    for f in sorted_files {
-        if f.ends_with(suffix) {
-            return vec![(*f).clone()];
+    let basename = suffix.rsplit_once('/').map(|(_, b)| b).unwrap_or(suffix);
+    if let Some(candidates) = by_basename.get(basename) {
+        for f in candidates {
+            if f.ends_with(suffix) {
+                return vec![(*f).to_string()];
+            }
         }
     }
     Vec::new()

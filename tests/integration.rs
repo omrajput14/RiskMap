@@ -758,10 +758,13 @@ fn test_9_llm_summary_is_strictly_scoped_to_read_closely_files() {
     git(repo, &["add", "."]);
     git(repo, &["commit", "-m", "base"]);
 
+    let fake_secret = format!("{}{}", "AKIA", "ABCDEF0123456789");
     write_file(
         repo,
         "src/auth/jwt.rs",
-        "pub fn verify(aud: &str) -> bool { !aud.is_empty() }\n",
+        &format!(
+            "pub fn verify(aud: &str) -> bool {{\n    let _k = \"{fake_secret}\";\n    !aud.is_empty()\n}}\n"
+        ),
     );
     write_file(
         repo,
@@ -774,8 +777,8 @@ fn test_9_llm_summary_is_strictly_scoped_to_read_closely_files() {
     let cfg = Config::default().compile().unwrap();
     let (report, diff_files) = analyze_repo_with_diff(repo, "HEAD~1", "HEAD", &cfg).unwrap();
 
-    let captured_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let cap_ref = Arc::clone(&captured_bodies);
+    let captured_reqs: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_ref = Arc::clone(&captured_reqs);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -786,8 +789,12 @@ fn test_9_llm_summary_is_strictly_scoped_to_read_closely_files() {
             let mut buf = vec![0u8; 65536];
             let n = stream.read(&mut buf).unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-            cap_ref.lock().unwrap().push(body);
+            let (head, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+            let first_line = head.lines().next().unwrap_or("").to_string();
+            cap_ref
+                .lock()
+                .unwrap()
+                .push((first_line, head.to_ascii_lowercase(), body.to_string()));
 
             let resp_json = match i {
                 0 => serde_json::json!({
@@ -829,9 +836,111 @@ fn test_9_llm_summary_is_strictly_scoped_to_read_closely_files() {
     }
 
     handle.join().unwrap();
-    for sent in captured_bodies.lock().unwrap().iter() {
+    let reqs = captured_reqs.lock().unwrap();
+    for (idx, (first_line, headers, sent)) in reqs.iter().enumerate() {
         assert!(sent.contains("src/auth/jwt.rs"));
-        // Non-ReadClosely file must NEVER be sent to the LLM
         assert!(!sent.contains("src/ui/label.rs"));
+        // Hardcoded secret must be redacted before leaving the process
+        assert!(!sent.contains(&fake_secret));
+        assert!(sent.contains("[REDACTED SECRET]"));
+        if idx == 2 {
+            // Gemini key must be in header, never query string
+            assert!(!first_line.contains("key="));
+            assert!(headers.contains("x-goog-api-key: test-key"));
+        }
     }
+}
+
+#[test]
+fn test_10_cli_binary_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_riskmap");
+    let dir = init_repo();
+    let repo = dir.path();
+
+    write_file(
+        repo,
+        "src/auth/jwt.rs",
+        "pub fn verify() -> bool { true }\n",
+    );
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "base"]);
+
+    let fake_secret = format!("{}{}", "AKIA", "9988776655443322");
+    write_file(
+        repo,
+        "src/auth/jwt.rs",
+        &format!(
+            "pub fn verify(tok: &str) -> bool {{\n    let _k = \"{fake_secret}\";\n    !tok.is_empty()\n}}\n"
+        ),
+    );
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "head"]);
+
+    // Policy exit code 2 with --fail-on-secrets (and secret never leaked to stdout)
+    let out = Command::new(bin)
+        .args([
+            "analyze",
+            "HEAD~1..HEAD",
+            "--repo-path",
+            repo.to_str().unwrap(),
+            "--color",
+            "never",
+            "--fail-on-secrets",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("src/auth/jwt.rs"));
+    assert!(!stdout.contains(&fake_secret));
+
+    // comment --dry-run
+    let dry = Command::new(bin)
+        .args([
+            "comment",
+            "--repo",
+            "org/repo",
+            "--pr",
+            "1",
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--repo-path",
+            repo.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stdout).contains(COMMENT_MARKER));
+
+    // Flag-like ref rejected cleanly
+    let bad = Command::new(bin)
+        .args([
+            "analyze",
+            "--repo-path",
+            repo.to_str().unwrap(),
+            "--base",
+            "--ext-diff",
+            "--head",
+            "HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    // init subcommand
+    let init_dir = TempDir::new().unwrap();
+    write_file(init_dir.path(), "src/app.rs", "fn main() {}\n");
+    let init_out = Command::new(bin)
+        .args(["init", "--repo-path", init_dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+    assert!(init_dir.path().join(".riskmap.toml").is_file());
+    assert!(init_dir
+        .path()
+        .join(".github/workflows/riskmap.yml")
+        .is_file());
 }

@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and upload (must start with v, e.g. v1.0.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -17,8 +22,13 @@ jobs:
       - name: Ensure GitHub Release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
+          case "$TAG" in
+            v*) ;;
+            *) echo "Release tag must start with 'v', got: $TAG" >&2; exit 1 ;;
+          esac
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "RiskMap $TAG" --generate-notes
           fi
@@ -53,5 +63,5 @@ jobs:
       - name: Upload release asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: gh release upload "$TAG" "riskmap-${{ matrix.target }}.tar.gz" --clobber

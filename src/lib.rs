@@ -44,13 +44,16 @@ pub fn analyze_repo_with_diff(
     head: &str,
     config: &CompiledConfig,
 ) -> Result<(AnalysisReport, Vec<DiffFile>)> {
-    let raw_diff = git::parse_diff(repo_path, base, head)?;
+    let base_sha = git::resolve_commit(repo_path, base)?;
+    let head_sha = git::resolve_commit(repo_path, head)?;
+
+    let raw_diff = git::parse_diff(repo_path, &base_sha, &head_sha)?;
     let diff_files: Vec<DiffFile> = raw_diff
         .into_iter()
         .filter(|f| !config.is_ignored(&f.path))
         .collect();
 
-    let repo_files: Vec<String> = git::list_repo_files(repo_path, head)?
+    let repo_files: Vec<String> = git::list_repo_files(repo_path, &head_sha)?
         .into_iter()
         .filter(|p| !should_skip_repo_file(p) && !config.is_ignored(p))
         .collect();
@@ -77,7 +80,7 @@ pub fn analyze_repo_with_diff(
         }
     }
 
-    let head_contents = git::read_files_at_ref(repo_path, head, &head_needed)?;
+    let head_contents = git::read_files_at_ref(repo_path, &head_sha, &head_needed)?;
 
     let codeowners = CODEOWNERS_CANDIDATE_PATHS
         .iter()
@@ -96,7 +99,7 @@ pub fn analyze_repo_with_diff(
         }
     }
     let base_needed: Vec<String> = base_needed_set.into_iter().collect();
-    let base_contents = git::read_files_at_ref(repo_path, base, &base_needed)?;
+    let base_contents = git::read_files_at_ref(repo_path, &base_sha, &base_needed)?;
 
     // Parallel import extraction using rayon; collect into BTreeMap for deterministic ordering
     let extracted: Vec<(String, Vec<String>)> = source_files

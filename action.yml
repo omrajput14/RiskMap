@@ -59,6 +59,9 @@ runs:
   steps:
     - name: Download RiskMap binary
       shell: bash
+      env:
+        ACTION_REPO: ${{ github.action_repository }}
+        INPUT_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
         OS=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -71,8 +74,8 @@ runs:
           *) echo "Unsupported platform: ${OS}-${ARCH}" >&2; exit 1 ;;
         esac
 
-        REPO="${GITHUB_ACTION_REPOSITORY:-omrajput14/readfirst}"
-        VER="${{ inputs.version }}"
+        REPO="${ACTION_REPO:-omrajput14/readfirst}"
+        VER="${INPUT_VERSION:-latest}"
         if [ "$VER" = "latest" ]; then
           URL="https://github.com/${REPO}/releases/latest/download/riskmap-${TARGET}.tar.gz"
         else
@@ -89,31 +92,39 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+        GH_PR_NUMBER: ${{ github.event.pull_request.number }}
+        GH_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        GH_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_CHECK_RUN: ${{ inputs.check-run }}
+        INPUT_SUMMARIZE: ${{ inputs.summarize }}
+        INPUT_LLM_PROVIDER: ${{ inputs.llm-provider }}
+        INPUT_LLM_MODEL: ${{ inputs.llm-model }}
+        INPUT_FAIL_ON_SECRETS: ${{ inputs.fail-on-secrets }}
+        INPUT_FAIL_ON_SMELLS: ${{ inputs.fail-on-smells }}
+        INPUT_MAX_RISK: ${{ inputs.max-risk }}
       run: |
         set -euo pipefail
-        BASE="${{ inputs.base }}"
-        HEAD="${{ inputs.head }}"
-        if [ -z "$BASE" ]; then
-          BASE="${{ github.event.pull_request.base.sha }}"
-        fi
-        if [ -z "$HEAD" ]; then
-          HEAD="${{ github.event.pull_request.head.sha }}"
-        fi
+        BASE="${INPUT_BASE:-$GH_BASE_SHA}"
+        HEAD="${INPUT_HEAD:-$GH_HEAD_SHA}"
 
         ARGS=(
           comment
-          --repo "${{ github.repository }}"
-          --pr "${{ github.event.pull_request.number }}"
+          --repo "$GH_REPO"
+          --pr "$GH_PR_NUMBER"
           --base "$BASE"
           --head "$HEAD"
         )
-        [ -n "${{ inputs.config }}" ] && ARGS+=(--config "${{ inputs.config }}")
-        [ "${{ inputs.check-run }}" = "true" ] && ARGS+=(--check-run --head-sha "$HEAD")
-        [ "${{ inputs.summarize }}" = "true" ] && ARGS+=(--summarize)
-        [ -n "${{ inputs.llm-provider }}" ] && ARGS+=(--llm-provider "${{ inputs.llm-provider }}")
-        [ -n "${{ inputs.llm-model }}" ] && ARGS+=(--llm-model "${{ inputs.llm-model }}")
-        [ "${{ inputs.fail-on-secrets }}" = "true" ] && ARGS+=(--fail-on-secrets)
-        [ "${{ inputs.fail-on-smells }}" = "true" ] && ARGS+=(--fail-on-smells)
-        [ -n "${{ inputs.max-risk }}" ] && ARGS+=(--max-risk "${{ inputs.max-risk }}")
+        [ -n "$INPUT_CONFIG" ] && ARGS+=(--config "$INPUT_CONFIG")
+        [ "$INPUT_CHECK_RUN" = "true" ] && ARGS+=(--check-run --head-sha "$HEAD")
+        [ "$INPUT_SUMMARIZE" = "true" ] && ARGS+=(--summarize)
+        [ -n "$INPUT_LLM_PROVIDER" ] && ARGS+=(--llm-provider "$INPUT_LLM_PROVIDER")
+        [ -n "$INPUT_LLM_MODEL" ] && ARGS+=(--llm-model "$INPUT_LLM_MODEL")
+        [ "$INPUT_FAIL_ON_SECRETS" = "true" ] && ARGS+=(--fail-on-secrets)
+        [ "$INPUT_FAIL_ON_SMELLS" = "true" ] && ARGS+=(--fail-on-smells)
+        [ -n "$INPUT_MAX_RISK" ] && ARGS+=(--max-risk "$INPUT_MAX_RISK")
 
         "$RISKMAP_BIN" "${ARGS[@]}"
