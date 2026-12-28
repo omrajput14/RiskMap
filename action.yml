@@ -1,5 +1,5 @@
 name: "RiskMap PR Triage"
-description: "Turn large pull requests into a guided reading order, change-propagation Mermaid map, explainable risk & AI-smell triage, and Check Run annotations."
+description: "Guided reading order, Mermaid change-propagation map, and explainable risk & AI-smell triage for pull requests."
 branding:
   icon: "map"
   color: "red"

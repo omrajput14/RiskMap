@@ -113,7 +113,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: omrajput14/readfirst@v1.0.0
+      - uses: omrajput14/readfirst@v1.0.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           check-run: "true"
