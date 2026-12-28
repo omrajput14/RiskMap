@@ -1,12 +1,22 @@
 use std::path::PathBuf;
+use std::process::{Command, ExitCode};
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use riskmap::analyze_repo;
-use riskmap::config::Config;
-use riskmap::github::{upsert_pr_comment, UpsertOutcome};
-use riskmap::render::{json::render_json, markdown::render_markdown, terminal::render_terminal};
+use riskmap::analyze_repo_with_diff;
+use riskmap::config::{Config, PolicyConfig};
+use riskmap::github::{create_check_run, upsert_pr_comment, UpsertOutcome};
+use riskmap::init::run_init;
+use riskmap::llm::{resolve_llm_request, summarize_read_closely};
+use riskmap::render::{
+    html::render_html,
+    json::render_json,
+    markdown::render_markdown,
+    sarif::render_sarif,
+    terminal::{render_terminal_with_color, ColorMode},
+};
+use riskmap::risk::evaluate_policy;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,6 +48,10 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = OutputFormat::Terminal)]
         format: OutputFormat,
 
+        /// Terminal ANSI color mode
+        #[arg(long, value_enum, default_value_t = ColorArg::Auto)]
+        color: ColorArg,
+
         /// Path to the git repository
         #[arg(long, default_value = ".")]
         repo_path: PathBuf,
@@ -45,6 +59,30 @@ enum Commands {
         /// Explicit path to .riskmap.toml config file
         #[arg(long)]
         config: Option<PathBuf>,
+
+        /// Opt-in BYO-key LLM summary scoped strictly to Read Closely files
+        #[arg(long)]
+        summarize: bool,
+
+        /// LLM provider override (openai | anthropic | gemini)
+        #[arg(long)]
+        llm_provider: Option<String>,
+
+        /// LLM model override
+        #[arg(long)]
+        llm_model: Option<String>,
+
+        /// Exit with code 2 if hardcoded secrets are detected
+        #[arg(long)]
+        fail_on_secrets: bool,
+
+        /// Exit with code 2 if any AI smells are flagged
+        #[arg(long)]
+        fail_on_smells: bool,
+
+        /// Exit with code 2 if any file score exceeds this threshold
+        #[arg(long)]
+        max_risk: Option<u32>,
     },
 
     /// Analyze a PR diff and upsert a single triage comment via the GitHub REST API
@@ -84,6 +122,49 @@ enum Commands {
         /// Render and print the comment without calling GitHub API
         #[arg(long)]
         dry_run: bool,
+
+        /// Opt-in BYO-key LLM summary scoped strictly to Read Closely files
+        #[arg(long)]
+        summarize: bool,
+
+        /// LLM provider override (openai | anthropic | gemini)
+        #[arg(long)]
+        llm_provider: Option<String>,
+
+        /// LLM model override
+        #[arg(long)]
+        llm_model: Option<String>,
+
+        /// Post a GitHub Check Run with inline line annotations
+        #[arg(long)]
+        check_run: bool,
+
+        /// Explicit commit SHA for the Check Run (defaults to resolved --head SHA)
+        #[arg(long)]
+        head_sha: Option<String>,
+
+        /// Exit with code 2 if hardcoded secrets are detected
+        #[arg(long)]
+        fail_on_secrets: bool,
+
+        /// Exit with code 2 if any AI smells are flagged
+        #[arg(long)]
+        fail_on_smells: bool,
+
+        /// Exit with code 2 if any file score exceeds this threshold
+        #[arg(long)]
+        max_risk: Option<u32>,
+    },
+
+    /// Auto-generate .riskmap.toml and .github/workflows/riskmap.yml
+    Init {
+        /// Path to the git repository
+        #[arg(long, default_value = ".")]
+        repo_path: PathBuf,
+
+        /// Overwrite existing config and workflow files
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -92,6 +173,25 @@ enum OutputFormat {
     Markdown,
     Json,
     Terminal,
+    Html,
+    Sarif,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ColorArg {
+    Auto,
+    Always,
+    Never,
+}
+
+impl From<ColorArg> for ColorMode {
+    fn from(c: ColorArg) -> Self {
+        match c {
+            ColorArg::Auto => ColorMode::Auto,
+            ColorArg::Always => ColorMode::Always,
+            ColorArg::Never => ColorMode::Never,
+        }
+    }
 }
 
 fn resolve_refs(
@@ -117,7 +217,45 @@ fn resolve_refs(
     ))
 }
 
-fn main() -> Result<()> {
+fn merge_policy(
+    base: &PolicyConfig,
+    fail_on_secrets: bool,
+    fail_on_smells: bool,
+    max_risk: Option<u32>,
+) -> PolicyConfig {
+    PolicyConfig {
+        fail_on_secrets: base.fail_on_secrets || fail_on_secrets,
+        fail_on_smells: base.fail_on_smells || fail_on_smells,
+        max_risk_score: max_risk.or(base.max_risk_score),
+    }
+}
+
+fn resolve_head_sha(repo_path: &std::path::Path, head_ref: &str) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["rev-parse", head_ref])
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "failed to resolve SHA for `{head_ref}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -126,19 +264,48 @@ fn main() -> Result<()> {
             base,
             head,
             format,
+            color,
             repo_path,
             config,
+            summarize,
+            llm_provider,
+            llm_model,
+            fail_on_secrets,
+            fail_on_smells,
+            max_risk,
         } => {
             let (base_ref, head_ref) =
                 resolve_refs(range.as_deref(), base.as_deref(), head.as_deref())?;
             let cfg = Config::load(&repo_path, config.as_deref())?.compile()?;
-            let report = analyze_repo(&repo_path, &base_ref, &head_ref, &cfg)?;
+            let (mut report, diff_files) =
+                analyze_repo_with_diff(&repo_path, &base_ref, &head_ref, &cfg)?;
+
+            if summarize {
+                let req = resolve_llm_request(
+                    llm_provider.as_deref().or(cfg.llm().provider.as_deref()),
+                    llm_model.as_deref().or(cfg.llm().model.as_deref()),
+                    cfg.llm().max_diff_bytes,
+                )?;
+                report.llm_summary = summarize_read_closely(&req, &report, &diff_files)?;
+            }
+
             let rendered = match format {
                 OutputFormat::Markdown => render_markdown(&report),
                 OutputFormat::Json => render_json(&report)?,
-                OutputFormat::Terminal => render_terminal(&report),
+                OutputFormat::Terminal => render_terminal_with_color(&report, color.into()),
+                OutputFormat::Html => render_html(&report),
+                OutputFormat::Sarif => render_sarif(&report)?,
             };
             print!("{rendered}");
+
+            let policy = merge_policy(cfg.policy(), fail_on_secrets, fail_on_smells, max_risk);
+            let violations = evaluate_policy(&report, &policy);
+            if !violations.is_empty() {
+                for v in &violations {
+                    eprintln!("{v}");
+                }
+                return Ok(ExitCode::from(2));
+            }
         }
         Commands::Comment {
             repo,
@@ -150,14 +317,40 @@ fn main() -> Result<()> {
             api_url,
             token,
             dry_run,
+            summarize,
+            llm_provider,
+            llm_model,
+            check_run,
+            head_sha,
+            fail_on_secrets,
+            fail_on_smells,
+            max_risk,
         } => {
             let cfg = Config::load(&repo_path, config.as_deref())?.compile()?;
-            let report = analyze_repo(&repo_path, &base, &head, &cfg)?;
+            let (mut report, diff_files) = analyze_repo_with_diff(&repo_path, &base, &head, &cfg)?;
+
+            if summarize {
+                let req = resolve_llm_request(
+                    llm_provider.as_deref().or(cfg.llm().provider.as_deref()),
+                    llm_model.as_deref().or(cfg.llm().model.as_deref()),
+                    cfg.llm().max_diff_bytes,
+                )?;
+                report.llm_summary = summarize_read_closely(&req, &report, &diff_files)?;
+            }
+
+            let policy = merge_policy(cfg.policy(), fail_on_secrets, fail_on_smells, max_risk);
+            let violations = evaluate_policy(&report, &policy);
             let body = render_markdown(&report);
 
             if dry_run {
                 print!("{body}");
-                return Ok(());
+                if !violations.is_empty() {
+                    for v in &violations {
+                        eprintln!("{v}");
+                    }
+                    return Ok(ExitCode::from(2));
+                }
+                return Ok(ExitCode::SUCCESS);
             }
 
             let Some(token) = token.filter(|t| !t.is_empty()) else {
@@ -172,8 +365,42 @@ fn main() -> Result<()> {
                     eprintln!("Updated RiskMap comment #{id}: {html_url}");
                 }
             }
+
+            if check_run {
+                let sha = match head_sha {
+                    Some(s) => s,
+                    None => resolve_head_sha(&repo_path, &head)?,
+                };
+                let outcome =
+                    create_check_run(&api_url, &token, &repo, &sha, &report, &violations)?;
+                eprintln!(
+                    "Created RiskMap Check Run #{} ({}, {} annotations): {}",
+                    outcome.id, outcome.conclusion, outcome.annotations_sent, outcome.html_url
+                );
+            }
+
+            if !violations.is_empty() {
+                for v in &violations {
+                    eprintln!("{v}");
+                }
+                return Ok(ExitCode::from(2));
+            }
+        }
+        Commands::Init { repo_path, force } => {
+            let res = run_init(&repo_path, force)?;
+            println!("Created {}", res.config_path.display());
+            println!("Created {}", res.workflow_path.display());
+            if !res.detected_languages.is_empty() {
+                println!("Detected languages: {}", res.detected_languages.join(", "));
+            }
+            if !res.detected_sensitive_dirs.is_empty() {
+                println!(
+                    "Detected sensitive directories: {}",
+                    res.detected_sensitive_dirs.join(", ")
+                );
+            }
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

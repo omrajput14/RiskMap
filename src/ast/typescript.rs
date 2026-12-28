@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser, Tree};
 
 use super::{
-    node_intersects_added, node_text, slice_before_body, strip_quotes, ExportedSymbol,
-    FileAstAnalysis, Language, SmellFinding,
+    count_added_branches, node_intersects_added, node_text, slice_before_body, strip_quotes,
+    ExportedSymbol, FileAstAnalysis, Language, SmellFinding,
 };
 
 fn parse(lang: Language, source: &str) -> Option<Tree> {
@@ -51,10 +51,13 @@ pub fn analyze(
         walk_smells(root, bytes, added_lines, is_test_file, &mut smells);
     }
 
+    let added_branch_count = count_added_branches(root, bytes, added_lines);
+
     FileAstAnalysis {
         imports,
         exports,
         smells,
+        added_branch_count,
     }
 }
 
@@ -166,13 +169,23 @@ fn collect_exports(root: Node<'_>, source: &str, out: &mut Vec<ExportedSymbol>) 
                             if let Some(name_node) = child.child_by_field_name("name") {
                                 let name = node_text(name_node, bytes).to_string();
                                 let sig = match child.child_by_field_name("value") {
-                                    Some(val) if val.kind() == "arrow_function" || val.kind() == "function_expression" => {
-                                        slice_before_body(source, child, val.child_by_field_name("body"))
+                                    Some(val)
+                                        if val.kind() == "arrow_function"
+                                            || val.kind() == "function_expression" =>
+                                    {
+                                        slice_before_body(
+                                            source,
+                                            child,
+                                            val.child_by_field_name("body"),
+                                        )
                                     }
                                     _ => {
                                         // Include type annotation if present, otherwise full declarator
                                         if let Some(ty) = child.child_by_field_name("type") {
-                                            format!("{name}{}", super::normalize_ws(node_text(ty, bytes)))
+                                            format!(
+                                                "{name}{}",
+                                                super::normalize_ws(node_text(ty, bytes))
+                                            )
                                         } else {
                                             name.clone()
                                         }
@@ -260,7 +273,13 @@ export function verify(token: string): boolean {
         assert!(res.imports.contains(&"./foo".to_string()));
         assert!(res.imports.contains(&"../bar".to_string()));
         assert_eq!(res.exports.len(), 2);
-        assert!(res.smells.iter().any(|s| s.description.contains("@ts-ignore")));
-        assert!(res.smells.iter().any(|s| s.description.contains("empty catch")));
+        assert!(res
+            .smells
+            .iter()
+            .any(|s| s.description.contains("@ts-ignore")));
+        assert!(res
+            .smells
+            .iter()
+            .any(|s| s.description.contains("empty catch")));
     }
 }

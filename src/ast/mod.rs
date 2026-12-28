@@ -1,7 +1,11 @@
+pub mod cpp;
 pub mod deps;
 pub mod go;
+pub mod java;
 pub mod python;
+pub mod ruby;
 pub mod rust;
+pub mod secrets;
 pub mod typescript;
 
 use std::collections::{BTreeMap, HashSet};
@@ -17,6 +21,9 @@ pub enum Language {
     Rust,
     Python,
     Go,
+    Java,
+    Cpp,
+    Ruby,
 }
 
 impl Language {
@@ -29,6 +36,9 @@ impl Language {
             "rs" => Some(Language::Rust),
             "py" => Some(Language::Python),
             "go" => Some(Language::Go),
+            "java" => Some(Language::Java),
+            "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" => Some(Language::Cpp),
+            "rb" => Some(Language::Ruby),
             _ => None,
         }
     }
@@ -52,6 +62,7 @@ pub struct FileAstAnalysis {
     pub imports: Vec<String>,
     pub exports: Vec<ExportedSymbol>,
     pub smells: Vec<SmellFinding>,
+    pub added_branch_count: usize,
 }
 
 pub fn analyze_source(
@@ -67,6 +78,9 @@ pub fn analyze_source(
         Language::Rust => rust::analyze(source, added_lines, is_test_file),
         Language::Python => python::analyze(source, added_lines, is_test_file),
         Language::Go => go::analyze(source, added_lines, is_test_file),
+        Language::Java => java::analyze(source, added_lines, is_test_file),
+        Language::Cpp => cpp::analyze(source, added_lines, is_test_file),
+        Language::Ruby => ruby::analyze(source, added_lines, is_test_file),
     }
 }
 
@@ -78,10 +92,16 @@ pub fn extract_imports_only(lang: Language, source: &str) -> Vec<String> {
         Language::Rust => rust::extract_imports(source),
         Language::Python => python::extract_imports(source),
         Language::Go => go::extract_imports(source),
+        Language::Java => java::extract_imports(source),
+        Language::Cpp => cpp::extract_imports(source),
+        Language::Ruby => ruby::extract_imports(source),
     }
 }
 
-pub fn diff_exports(base_exports: &[ExportedSymbol], head_exports: &[ExportedSymbol]) -> Vec<String> {
+pub fn diff_exports(
+    base_exports: &[ExportedSymbol],
+    head_exports: &[ExportedSymbol],
+) -> Vec<String> {
     let base_map: BTreeMap<(&str, &str), &str> = base_exports
         .iter()
         .map(|s| ((s.kind.as_str(), s.name.as_str()), s.signature.as_str()))
@@ -107,6 +127,74 @@ pub fn diff_exports(base_exports: &[ExportedSymbol], head_exports: &[ExportedSym
         }
     }
     changes
+}
+
+pub(crate) fn count_added_branches(
+    root: Node<'_>,
+    source: &[u8],
+    added_lines: &HashSet<usize>,
+) -> usize {
+    if added_lines.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    walk_branches(root, source, added_lines, &mut count);
+    count
+}
+
+fn walk_branches(node: Node<'_>, source: &[u8], added_lines: &HashSet<usize>, count: &mut usize) {
+    let line = node.start_position().row + 1;
+    if added_lines.contains(&line) {
+        let is_branch = matches!(
+            node.kind(),
+            "if_statement"
+                | "if_expression"
+                | "if"
+                | "elsif"
+                | "unless"
+                | "elif_clause"
+                | "for_statement"
+                | "for_in_statement"
+                | "for_expression"
+                | "for_range_loop"
+                | "enhanced_for_statement"
+                | "for"
+                | "while_statement"
+                | "while_expression"
+                | "while"
+                | "do_statement"
+                | "loop_expression"
+                | "match_expression"
+                | "switch_statement"
+                | "switch_expression"
+                | "expression_switch_statement"
+                | "type_switch_statement"
+                | "case_statement"
+                | "switch_case"
+                | "match_arm"
+                | "when"
+                | "try_statement"
+                | "catch_clause"
+                | "except_clause"
+                | "rescue"
+                | "conditional_expression"
+                | "ternary_expression"
+        ) || (matches!(
+            node.kind(),
+            "binary_expression" | "boolean_operator" | "binary"
+        ) && node
+            .child_by_field_name("operator")
+            .is_some_and(|op| matches!(node_text(op, source), "&&" | "||" | "and" | "or")));
+
+        if is_branch {
+            *count += 1;
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        walk_branches(child, source, added_lines, count);
+    }
 }
 
 pub(crate) fn node_text<'a>(node: Node<'a>, source: &'a [u8]) -> &'a str {
@@ -147,9 +235,15 @@ pub(crate) fn strip_quotes(s: &str) -> String {
     t.to_string()
 }
 
-pub(crate) fn slice_before_body(source: &str, node: Node<'_>, body_node: Option<Node<'_>>) -> String {
+pub(crate) fn slice_before_body(
+    source: &str,
+    node: Node<'_>,
+    body_node: Option<Node<'_>>,
+) -> String {
     let start = node.start_byte();
-    let end = body_node.map(|b| b.start_byte()).unwrap_or_else(|| node.end_byte());
+    let end = body_node
+        .map(|b| b.start_byte())
+        .unwrap_or_else(|| node.end_byte());
     if end >= start && end <= source.len() {
         normalize_ws(&source[start..end])
     } else {

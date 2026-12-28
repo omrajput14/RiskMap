@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, PathBuf};
 
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -14,26 +14,27 @@ pub struct DependencyGraph {
 }
 
 impl DependencyGraph {
-    pub fn build(
-        repo_files: &[String],
-        imports_by_file: &HashMap<String, Vec<String>>,
-    ) -> Self {
+    pub fn build(repo_files: &[String], imports_by_file: &BTreeMap<String, Vec<String>>) -> Self {
         let mut graph = DiGraph::new();
         let mut node_by_path = HashMap::new();
 
-        for path in repo_files {
-            if !node_by_path.contains_key(path) {
-                let idx = graph.add_node(path.clone());
-                node_by_path.insert(path.clone(), idx);
+        let mut sorted_files: Vec<&String> = repo_files.iter().collect();
+        sorted_files.sort();
+        sorted_files.dedup();
+
+        for path in &sorted_files {
+            if !node_by_path.contains_key(*path) {
+                let idx = graph.add_node((*path).clone());
+                node_by_path.insert((*path).clone(), idx);
             }
         }
 
-        let file_set: HashSet<&str> = repo_files.iter().map(|s| s.as_str()).collect();
-        let mut go_dir_index: HashMap<String, Vec<String>> = HashMap::new();
-        for path in repo_files {
+        let file_set: HashSet<&str> = sorted_files.iter().map(|s| s.as_str()).collect();
+        let mut go_dir_index: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for path in &sorted_files {
             if path.ends_with(".go") {
                 let dir = parent_dir(path);
-                go_dir_index.entry(dir).or_default().push(path.clone());
+                go_dir_index.entry(dir).or_default().push((*path).clone());
             }
         }
 
@@ -46,7 +47,14 @@ impl DependencyGraph {
                 continue;
             };
             for raw in raw_imports {
-                let targets = resolve_import(lang, from_path, raw, &file_set, &go_dir_index);
+                let targets = resolve_import(
+                    lang,
+                    from_path,
+                    raw,
+                    &file_set,
+                    &sorted_files,
+                    &go_dir_index,
+                );
                 for target in targets {
                     if target == *from_path {
                         continue;
@@ -70,7 +78,11 @@ impl DependencyGraph {
     pub fn fan_in(&self, path: &str) -> usize {
         self.node_by_path
             .get(path)
-            .map(|&idx| self.graph.neighbors_directed(idx, Direction::Incoming).count())
+            .map(|&idx| {
+                self.graph
+                    .neighbors_directed(idx, Direction::Incoming)
+                    .count()
+            })
             .unwrap_or(0)
     }
 
@@ -78,7 +90,11 @@ impl DependencyGraph {
     pub fn fan_out(&self, path: &str) -> usize {
         self.node_by_path
             .get(path)
-            .map(|&idx| self.graph.neighbors_directed(idx, Direction::Outgoing).count())
+            .map(|&idx| {
+                self.graph
+                    .neighbors_directed(idx, Direction::Outgoing)
+                    .count()
+            })
             .unwrap_or(0)
     }
 
@@ -180,7 +196,15 @@ pub fn should_skip_repo_file(path: &str) -> bool {
     for seg in lower.split('/') {
         if matches!(
             seg,
-            "node_modules" | "target" | "vendor" | ".git" | "dist" | "build" | "__pycache__" | ".venv" | "venv"
+            "node_modules"
+                | "target"
+                | "vendor"
+                | ".git"
+                | "dist"
+                | "build"
+                | "__pycache__"
+                | ".venv"
+                | "venv"
         ) {
             return true;
         }
@@ -221,7 +245,8 @@ fn resolve_import(
     from_path: &str,
     raw: &str,
     file_set: &HashSet<&str>,
-    go_dir_index: &HashMap<String, Vec<String>>,
+    sorted_files: &[&String],
+    go_dir_index: &BTreeMap<String, Vec<String>>,
 ) -> Vec<String> {
     let base_dir = parent_dir(from_path);
     match lang {
@@ -231,6 +256,9 @@ fn resolve_import(
         Language::Rust => resolve_rust_import(from_path, &base_dir, raw, file_set),
         Language::Python => resolve_python_import(&base_dir, raw, file_set),
         Language::Go => resolve_go_import(raw, go_dir_index),
+        Language::Java => resolve_java_import(raw, sorted_files),
+        Language::Cpp => resolve_cpp_import(&base_dir, raw, file_set, sorted_files),
+        Language::Ruby => resolve_ruby_import(&base_dir, raw, file_set),
     }
 }
 
@@ -254,12 +282,7 @@ fn resolve_ts_import(base_dir: &str, raw: &str, file_set: &HashSet<&str>) -> Vec
     for ext in [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs"] {
         tries.push(format!("{stripped}{ext}"));
     }
-    for idx in [
-        "index.ts",
-        "index.tsx",
-        "index.js",
-        "index.jsx",
-    ] {
+    for idx in ["index.ts", "index.tsx", "index.js", "index.jsx"] {
         tries.push(format!("{stripped}/{idx}"));
     }
 
@@ -289,17 +312,7 @@ fn resolve_rust_import(
     let (start_dir, segs): (String, Vec<&str>) = if let Some(rest) = clean.strip_prefix("crate::") {
         (rust_crate_src_root(from_path), rest.split("::").collect())
     } else if let Some(rest) = clean.strip_prefix("self::") {
-        let dir = if from_path.ends_with("/mod.rs")
-            || from_path.ends_with("/lib.rs")
-            || from_path.ends_with("/main.rs")
-            || from_path == "lib.rs"
-            || from_path == "main.rs"
-        {
-            base_dir.to_string()
-        } else {
-            // foo.rs with `self::bar` looks under foo/bar.rs or sibling bar.rs
-            base_dir.to_string()
-        };
+        let dir = base_dir.to_string();
         (dir, rest.split("::").collect())
     } else if let Some(rest) = clean.strip_prefix("super::") {
         let parent = parent_dir(base_dir);
@@ -308,7 +321,6 @@ fn resolve_rust_import(
         } else {
             parent_dir(&parent)
         };
-        // Try both direct parent and base_dir's parent for non-mod.rs files
         let direct = try_rust_prefixes(&parent, &rest.split("::").collect::<Vec<_>>(), file_set);
         if let Some(hit) = direct {
             return vec![hit];
@@ -322,14 +334,11 @@ fn resolve_rust_import(
         return vec![hit];
     }
 
-    // For `use crate::foo::Bar` where `foo.rs` defines `Bar`, also check stripping the last segment
-    // when start_dir already tried all prefixes inside try_rust_prefixes.
-    // Additional fallback for nested `crate::a::b` where `src/a/mod.rs` exists and `b` is a symbol inside it.
-    if clean.starts_with("crate::") {
+    if clean.starts_with("crate::") && segs.is_empty() {
         let root = rust_crate_src_root(from_path);
         for leaf in ["lib.rs", "main.rs"] {
             let candidate = normalize_join(&root, leaf);
-            if candidate != from_path && file_set.contains(candidate.as_str()) && segs.is_empty() {
+            if candidate != from_path && file_set.contains(candidate.as_str()) {
                 return vec![candidate];
             }
         }
@@ -402,7 +411,6 @@ fn resolve_python_import(base_dir: &str, raw: &str, file_set: &HashSet<&str>) ->
             if file_set.contains(init.as_str()) {
                 return vec![init];
             }
-            // Common src/ layout
             let src_py = format!("src/{rel}.py");
             if file_set.contains(src_py.as_str()) {
                 return vec![src_py];
@@ -412,16 +420,14 @@ fn resolve_python_import(base_dir: &str, raw: &str, file_set: &HashSet<&str>) ->
     Vec::new()
 }
 
-fn resolve_go_import(raw: &str, go_dir_index: &HashMap<String, Vec<String>>) -> Vec<String> {
+fn resolve_go_import(raw: &str, go_dir_index: &BTreeMap<String, Vec<String>>) -> Vec<String> {
     let segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
     if segs.is_empty() {
         return Vec::new();
     }
-    // Match the longest suffix of the Go import path to a repo directory containing .go files
     for start in 0..segs.len() {
         let suffix = segs[start..].join("/");
         if let Some(files) = go_dir_index.get(&suffix) {
-            // Return non-test .go files first, deterministically sorted
             let mut non_test: Vec<String> = files
                 .iter()
                 .filter(|f| !f.ends_with("_test.go"))
@@ -436,32 +442,126 @@ fn resolve_go_import(raw: &str, go_dir_index: &HashMap<String, Vec<String>>) -> 
     Vec::new()
 }
 
+fn resolve_java_import(raw: &str, sorted_files: &[&String]) -> Vec<String> {
+    let clean = raw.trim().trim_end_matches(".*");
+    let segs: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let full_suffix = format!("{}.java", segs.join("/"));
+    for f in sorted_files {
+        if f.ends_with(&full_suffix) {
+            return vec![(*f).clone()];
+        }
+    }
+    // Static import fallback: `com.acme.Auth.verify` -> `com/acme/Auth.java`
+    if segs.len() >= 2 {
+        let parent_suffix = format!("{}.java", segs[..segs.len() - 1].join("/"));
+        for f in sorted_files {
+            if f.ends_with(&parent_suffix) {
+                return vec![(*f).clone()];
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn resolve_cpp_import(
+    base_dir: &str,
+    raw: &str,
+    file_set: &HashSet<&str>,
+    sorted_files: &[&String],
+) -> Vec<String> {
+    let rel = normalize_join(base_dir, raw);
+    if file_set.contains(rel.as_str()) {
+        return vec![rel];
+    }
+    for root in ["include", "src"] {
+        let candidate = normalize_join(root, raw);
+        if file_set.contains(candidate.as_str()) {
+            return vec![candidate];
+        }
+    }
+    let suffix = raw.trim_start_matches("./");
+    for f in sorted_files {
+        if f.ends_with(suffix) {
+            return vec![(*f).clone()];
+        }
+    }
+    Vec::new()
+}
+
+fn resolve_ruby_import(base_dir: &str, raw: &str, file_set: &HashSet<&str>) -> Vec<String> {
+    let mut tries = Vec::new();
+    if raw.starts_with("./") || raw.starts_with("../") {
+        let base = normalize_join(base_dir, raw);
+        tries.push(base.clone());
+        if !base.ends_with(".rb") {
+            tries.push(format!("{base}.rb"));
+        }
+    } else {
+        for prefix in ["", "lib/", "app/", "app/models/", "app/services/", "src/"] {
+            let base = format!("{prefix}{raw}");
+            tries.push(base.clone());
+            if !base.ends_with(".rb") {
+                tries.push(format!("{base}.rb"));
+            }
+        }
+    }
+    for t in tries {
+        if file_set.contains(t.as_str()) {
+            return vec![t];
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn resolves_rust_and_ts_imports_and_computes_fan_in() {
+    fn resolves_rust_java_cpp_ruby_imports_and_computes_fan_in() {
         let files = vec![
             "src/auth/jwt.rs".to_string(),
             "src/api/login.rs".to_string(),
             "src/api/logout.rs".to_string(),
             "src/ui/button.rs".to_string(),
+            "src/main/java/com/acme/auth/JwtVerifier.java".to_string(),
+            "src/main/java/com/acme/api/LoginController.java".to_string(),
+            "include/auth/jwt.hpp".to_string(),
+            "src/server.cpp".to_string(),
+            "lib/auth/jwt.rb".to_string(),
+            "lib/session.rb".to_string(),
         ];
-        let mut imports = HashMap::new();
+        let mut imports = BTreeMap::new();
         imports.insert(
             "src/api/login.rs".into(),
             vec!["crate::auth::jwt::verify".into()],
         );
+        imports.insert("src/api/logout.rs".into(), vec!["crate::auth::jwt".into()]);
         imports.insert(
-            "src/api/logout.rs".into(),
-            vec!["crate::auth::jwt".into()],
+            "src/main/java/com/acme/api/LoginController.java".into(),
+            vec!["com.acme.auth.JwtVerifier".into()],
         );
+        imports.insert("src/server.cpp".into(), vec!["auth/jwt.hpp".into()]);
+        imports.insert("lib/session.rb".into(), vec!["./auth/jwt".into()]);
+
         let g = DependencyGraph::build(&files, &imports);
         assert_eq!(g.fan_in("src/auth/jwt.rs"), 2);
-        assert_eq!(g.fan_out("src/api/login.rs"), 1);
+        assert_eq!(g.fan_in("src/main/java/com/acme/auth/JwtVerifier.java"), 1);
+        assert_eq!(g.fan_in("include/auth/jwt.hpp"), 1);
+        assert_eq!(g.fan_in("lib/auth/jwt.rb"), 1);
 
-        let pr_files: HashSet<String> = files.into_iter().collect();
+        let pr_files: HashSet<String> = [
+            "src/auth/jwt.rs",
+            "src/api/login.rs",
+            "src/api/logout.rs",
+            "src/ui/button.rs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let disc = g.disconnected_files(&pr_files);
         assert_eq!(disc, HashSet::from(["src/ui/button.rs".to_string()]));
     }

@@ -3,15 +3,13 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser, Tree};
 
 use super::{
-    node_intersects_added, node_text, slice_before_body, strip_quotes, ExportedSymbol,
-    FileAstAnalysis, SmellFinding,
+    count_added_branches, node_intersects_added, node_text, slice_before_body, strip_quotes,
+    ExportedSymbol, FileAstAnalysis, SmellFinding,
 };
 
 fn parse(source: &str) -> Option<Tree> {
     let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_go::LANGUAGE.into())
-        .ok()?;
+    parser.set_language(&tree_sitter_go::LANGUAGE.into()).ok()?;
     parser.parse(source, None)
 }
 
@@ -24,11 +22,7 @@ pub fn extract_imports(source: &str) -> Vec<String> {
     imports
 }
 
-pub fn analyze(
-    source: &str,
-    added_lines: &HashSet<usize>,
-    is_test_file: bool,
-) -> FileAstAnalysis {
+pub fn analyze(source: &str, added_lines: &HashSet<usize>, is_test_file: bool) -> FileAstAnalysis {
     let Some(tree) = parse(source) else {
         return FileAstAnalysis::default();
     };
@@ -46,10 +40,13 @@ pub fn analyze(
         walk_smells(root, bytes, added_lines, is_test_file, &mut smells);
     }
 
+    let added_branch_count = count_added_branches(root, bytes, added_lines);
+
     FileAstAnalysis {
         imports,
         exports,
         smells,
+        added_branch_count,
     }
 }
 
@@ -150,9 +147,7 @@ fn walk_smells(
                 if cond_compact == "err!=nil" {
                     if let Some(body) = node.child_by_field_name("consequence") {
                         let mut bc = body.walk();
-                        let has_stmt = body
-                            .named_children(&mut bc)
-                            .any(|c| c.kind() != "comment");
+                        let has_stmt = body.named_children(&mut bc).any(|c| c.kind() != "comment");
                         if !has_stmt {
                             out.push(SmellFinding {
                                 line: node.start_position().row + 1,
@@ -203,6 +198,9 @@ func helper() {}
         assert_eq!(res.exports.len(), 1);
         assert_eq!(res.exports[0].name, "VerifyToken");
         assert!(res.smells.iter().any(|s| s.description.contains("nolint")));
-        assert!(res.smells.iter().any(|s| s.description.contains("err != nil")));
+        assert!(res
+            .smells
+            .iter()
+            .any(|s| s.description.contains("err != nil")));
     }
 }

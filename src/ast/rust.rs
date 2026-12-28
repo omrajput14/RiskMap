@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser, Tree};
 
 use super::{
-    node_intersects_added, node_text, slice_before_body, ExportedSymbol, FileAstAnalysis,
-    SmellFinding,
+    count_added_branches, node_intersects_added, node_text, slice_before_body, ExportedSymbol,
+    FileAstAnalysis, SmellFinding,
 };
 
 fn parse(source: &str) -> Option<Tree> {
@@ -24,11 +24,7 @@ pub fn extract_imports(source: &str) -> Vec<String> {
     imports
 }
 
-pub fn analyze(
-    source: &str,
-    added_lines: &HashSet<usize>,
-    is_test_file: bool,
-) -> FileAstAnalysis {
+pub fn analyze(source: &str, added_lines: &HashSet<usize>, is_test_file: bool) -> FileAstAnalysis {
     let Some(tree) = parse(source) else {
         return FileAstAnalysis::default();
     };
@@ -46,10 +42,13 @@ pub fn analyze(
         walk_smells(root, bytes, added_lines, is_test_file, false, &mut smells);
     }
 
+    let added_branch_count = count_added_branches(root, bytes, added_lines);
+
     FileAstAnalysis {
         imports,
         exports,
         smells,
+        added_branch_count,
     }
 }
 
@@ -282,7 +281,9 @@ mod tests {
         let added: HashSet<usize> = [6, 16].into_iter().collect();
         let res = analyze(src, &added, false);
         assert!(res.imports.contains(&"crate::auth::jwt".to_string()));
-        assert!(res.imports.contains(&"crate::auth::claims::Claims".to_string()));
+        assert!(res
+            .imports
+            .contains(&"crate::auth::claims::Claims".to_string()));
         assert!(res.imports.contains(&"self::helper".to_string()));
         assert_eq!(res.exports.len(), 1);
         assert_eq!(res.exports[0].name, "verify");
@@ -305,6 +306,9 @@ pub fn run(r: Result<(), ()>) {
         let added: HashSet<usize> = [2, 6].into_iter().collect();
         let res = analyze(src, &added, false);
         assert!(res.smells.iter().any(|s| s.description.contains("allow(")));
-        assert!(res.smells.iter().any(|s| s.description.contains("empty `Err")));
+        assert!(res
+            .smells
+            .iter()
+            .any(|s| s.description.contains("empty `Err")));
     }
 }

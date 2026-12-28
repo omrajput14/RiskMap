@@ -127,7 +127,10 @@ pub fn read_files_at_ref(
         .spawn()
         .with_context(|| "failed to spawn git cat-file --batch")?;
 
-    let mut stdin = child.stdin.take().context("missing stdin for git cat-file")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("missing stdin for git cat-file")?;
     let stdout = child
         .stdout
         .take()

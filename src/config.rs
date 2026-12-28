@@ -22,6 +22,7 @@ const DEFAULT_AUTO_DEMOTE_PATTERNS: &[(&str, &str)] = &[
     ("**/pnpm-lock.yaml", "lockfile"),
     ("**/poetry.lock", "lockfile"),
     ("**/go.sum", "lockfile"),
+    ("**/Gemfile.lock", "lockfile"),
     ("**/*.snap", "snapshot"),
     ("**/__snapshots__/**", "snapshot"),
     ("**/*.generated.*", "generated file"),
@@ -88,6 +89,40 @@ impl Default for GraphConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PolicyConfig {
+    #[serde(default)]
+    pub fail_on_secrets: bool,
+    #[serde(default)]
+    pub fail_on_smells: bool,
+    #[serde(default)]
+    pub max_risk_score: Option<u32>,
+}
+
+fn default_max_diff_bytes() -> usize {
+    16 * 1024
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmConfig {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_max_diff_bytes")]
+    pub max_diff_bytes: usize,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            max_diff_bytes: default_max_diff_bytes(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -102,6 +137,10 @@ pub struct Config {
     pub thresholds: ScoreThresholds,
     #[serde(default)]
     pub graph: GraphConfig,
+    #[serde(default)]
+    pub policy: PolicyConfig,
+    #[serde(default)]
+    pub llm: LlmConfig,
 }
 
 impl Default for Config {
@@ -113,6 +152,8 @@ impl Default for Config {
             auto_demote_paths: Vec::new(),
             thresholds: ScoreThresholds::default(),
             graph: GraphConfig::default(),
+            policy: PolicyConfig::default(),
+            llm: LlmConfig::default(),
         }
     }
 }
@@ -208,10 +249,12 @@ impl CompiledConfig {
 
     pub fn matched_sensitive_pattern(&self, path: &str) -> Option<String> {
         let normalized = normalize_path(path);
-        // globset's `**/auth/**` matches `src/auth/jwt.rs` and `auth/jwt.rs`
-        // (with globset, `**/foo/**` matches leading `foo/` in recent versions,
-        // and we also check with a leading `./` fallback if needed).
-        if let Some(idx) = self.sensitive_set.matches(normalized.as_str()).into_iter().next() {
+        if let Some(idx) = self
+            .sensitive_set
+            .matches(normalized.as_str())
+            .into_iter()
+            .next()
+        {
             return Some(self.sensitive_patterns[idx].clone());
         }
         None
@@ -244,6 +287,14 @@ impl CompiledConfig {
     pub fn max_nodes(&self) -> usize {
         self.raw.graph.max_nodes.clamp(2, 15)
     }
+
+    pub fn policy(&self) -> &PolicyConfig {
+        &self.raw.policy
+    }
+
+    pub fn llm(&self) -> &LlmConfig {
+        &self.raw.llm
+    }
 }
 
 fn normalize_path(path: &str) -> String {
@@ -260,12 +311,18 @@ mod tests {
         let cfg = Config::default().compile().unwrap();
         assert!(cfg.matched_sensitive_pattern("src/auth/jwt.rs").is_some());
         assert!(cfg.matched_sensitive_pattern("auth/jwt.rs").is_some());
-        assert!(cfg.matched_sensitive_pattern("db/migrations/001.sql").is_some());
+        assert!(cfg
+            .matched_sensitive_pattern("db/migrations/001.sql")
+            .is_some());
         assert!(cfg
             .matched_sensitive_pattern(".github/workflows/ci.yml")
             .is_some());
-        assert!(cfg.matched_sensitive_pattern("src/payments/stripe.ts").is_some());
-        assert!(cfg.matched_sensitive_pattern("src/utils/format.ts").is_none());
+        assert!(cfg
+            .matched_sensitive_pattern("src/payments/stripe.ts")
+            .is_some());
+        assert!(cfg
+            .matched_sensitive_pattern("src/utils/format.ts")
+            .is_none());
     }
 
     #[test]
@@ -273,7 +330,10 @@ mod tests {
         let cfg = Config::default().compile().unwrap();
         assert!(cfg.auto_demote_reason("Cargo.lock").is_some());
         assert!(cfg.auto_demote_reason("web/package-lock.json").is_some());
-        assert!(cfg.auto_demote_reason("src/__snapshots__/app.snap").is_some());
+        assert!(cfg.auto_demote_reason("Gemfile.lock").is_some());
+        assert!(cfg
+            .auto_demote_reason("src/__snapshots__/app.snap")
+            .is_some());
         assert!(cfg.auto_demote_reason("src/api.generated.ts").is_some());
         assert!(cfg.auto_demote_reason("docs/README.md").is_some());
         assert!(cfg.auto_demote_reason("tests/fixtures/data.json").is_some());
@@ -289,14 +349,28 @@ ignored_paths = ["**/vendor/**"]
 [thresholds]
 read_closely = 60
 skim = 25
+[policy]
+fail_on_secrets = true
+max_risk_score = 90
+[llm]
+provider = "openai"
+max_diff_bytes = 8192
 "#;
         let cfg: Config = toml::from_str(toml_str).unwrap();
         let compiled = cfg.compile().unwrap();
-        assert!(compiled.matched_sensitive_pattern("src/auth/jwt.rs").is_none());
-        assert!(compiled.matched_sensitive_pattern("services/billing/charge.go").is_some());
+        assert!(compiled
+            .matched_sensitive_pattern("src/auth/jwt.rs")
+            .is_none());
+        assert!(compiled
+            .matched_sensitive_pattern("services/billing/charge.go")
+            .is_some());
         assert!(compiled.is_ignored("third_party/vendor/foo.go"));
         assert_eq!(compiled.tier_for_score(55), RiskTier::Skim);
         assert_eq!(compiled.tier_for_score(60), RiskTier::ReadClosely);
         assert_eq!(compiled.tier_for_score(24), RiskTier::ProbablySafe);
+        assert!(compiled.policy().fail_on_secrets);
+        assert_eq!(compiled.policy().max_risk_score, Some(90));
+        assert_eq!(compiled.llm().provider.as_deref(), Some("openai"));
+        assert_eq!(compiled.llm().max_diff_bytes, 8192);
     }
 }
