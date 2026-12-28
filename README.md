@@ -1,16 +1,14 @@
 # RiskMap
 
-A fast, single-binary Rust CLI and GitHub Action that turns large pull requests into a **guided reading order**, a **change-propagation Mermaid map**, and an **explainable risk & AI-smell triage**—posted as one clean, self-updating PR comment.
+RiskMap is a single-binary Rust CLI and GitHub Action for reviewing large pull requests. It sorts changed files into a reading order based on the import graph instead of alphabetical order, renders a Mermaid map of how changes propagate between modules, and scores each file with explainable risk and AI-smell signals. In CI, it posts the result as one PR comment and updates it in place on new pushes.
 
-- **Comprehension first**: Sort changed files by dependency flow (`Start Here` → `Core Logic` → `Ripple Effects`), not alphabetical order.
-- **Zero-LLM, 100% deterministic**: Runs in ~0.4–1s locally or in CI, costs nothing, never leaves your repo, and gives auditable reasons for every point scored.
-- **Single binary**: Works locally before you open a PR and in CI via a composite GitHub Action.
+It runs locally or in CI in roughly 0.4 to 1 second with no LLM calls, no API costs, and no code leaving your repo. Every score lists the exact rules that produced it.
 
----
+![RiskMap CLI demo](assets/demo.gif)
 
-## Real Output (`honojs/hono` `HEAD~20..HEAD`)
+## Real output (`honojs/hono` `HEAD~20..HEAD`)
 
-Captured directly with `./target/release/riskmap analyze --base HEAD~20 --head HEAD --format markdown` on a shallow clone of `honojs/hono` (**32 files changed, +1,243 / -774, 0.43s CPU / 1.04s wall**):
+Output from `./target/release/riskmap analyze --base HEAD~20 --head HEAD --format markdown` on a shallow clone of `honojs/hono` (32 files changed, +1,243 / -774, 0.43s CPU / 1.04s wall):
 
 <!-- riskmap-triage-comment -->
 ## RiskMap PR Triage
@@ -118,11 +116,9 @@ flowchart LR
 
 </details>
 
-*(Note: `HEAD~20..HEAD` spans 20 independent commits, so RiskMap flags the disjoint modules as disconnected from the `src/jsx` component, auto-demotes `pnpm-lock.yaml` and `docs/MIGRATION.md`, catches the `DefineHandler` signature change, and spots real empty `catch` blocks on `src/utils/stream.ts:9` and `src/client/fetch-result-please.ts:34`.)*
+Because `HEAD~20..HEAD` spans 20 separate commits, RiskMap flags the unrelated modules as disconnected from the `src/jsx` component. It also auto-demotes `pnpm-lock.yaml` and `docs/MIGRATION.md`, catches the `DefineHandler` signature change, and finds empty `catch` blocks at `src/utils/stream.ts:9` and `src/client/fetch-result-please.ts:34`.
 
----
-
-## GitHub Action (5 lines)
+## GitHub Action
 
 ```yaml
 - uses: actions/checkout@v4
@@ -132,11 +128,9 @@ flowchart LR
     github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-The composite action downloads the prebuilt release binary for Linux/macOS (`x86_64` / `aarch64`) and upserts a single PR comment marked with `<!-- riskmap-triage-comment -->` (PATCH on update, POST on first run).
+The composite action downloads the prebuilt release binary for Linux or macOS (`x86_64` / `aarch64`) and upserts one PR comment tagged with `<!-- riskmap-triage-comment -->` (POST on the first run, PATCH on updates).
 
----
-
-## Local CLI Usage
+## Local CLI usage
 
 ```bash
 # Build from source
@@ -145,7 +139,7 @@ cargo build --release
 # Analyze a branch range locally
 riskmap analyze main..HEAD
 
-# Explicit refs + output format (terminal | markdown | json)
+# Explicit refs and output format (terminal | markdown | json)
 riskmap analyze --base origin/main --head HEAD --format markdown
 riskmap analyze --base HEAD~1 --head HEAD --format json
 
@@ -156,21 +150,18 @@ riskmap comment --repo owner/repo --pr 42 --base origin/main --head HEAD --dry-r
 GITHUB_TOKEN=ghp_... riskmap comment --repo owner/repo --pr 42 --base origin/main --head HEAD
 ```
 
----
+## Supported languages (v0.1)
 
-## Supported Languages (v0.1)
+RiskMap parses these languages with `tree-sitter`:
 
-Parsed with `tree-sitter`:
-- **TypeScript / TSX / JavaScript** (imports, re-exports, `require()`, exported signatures, empty `catch`, `@ts-ignore` / `@ts-expect-error` / `@ts-nocheck`)
-- **Rust** (`use` trees & `mod foo;`, bare `pub` signatures, `.unwrap()`/`.expect()` outside `#[cfg(test)]`, `#[allow(...)]`, empty `Err(...) => {}`)
-- **Python** (`import` / `from ... import`, public top-level `def`/`class`, `except: pass`/`...`, `# type: ignore`)
-- **Go** (`import` specs, exported uppercase funcs/methods/types, empty `if err != nil {}`, `//nolint`)
+- TypeScript, TSX, and JavaScript: imports, re-exports, `require()`, exported signatures, empty `catch` blocks, and `@ts-ignore` / `@ts-expect-error` / `@ts-nocheck`.
+- Rust: `use` trees and `mod foo;` declarations, bare `pub` signatures, `.unwrap()` and `.expect()` outside `#[cfg(test)]`, `#[allow(...)]`, and empty `Err(...) => {}` arms.
+- Python: `import` and `from ... import`, public top-level `def` and `class`, `except: pass` / `...`, and `# type: ignore`.
+- Go: `import` specs, exported uppercase funcs, methods, and types, empty `if err != nil {}` blocks, and `//nolint`.
 
-Dependency manifests checked for newly added external packages: `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`.
+It also checks `Cargo.toml`, `package.json`, `go.mod`, and `pyproject.toml` for newly added external dependencies.
 
----
-
-## Scoring & Signals
+## Scoring and signals
 
 | Signal | Points | Notes |
 | --- | :---: | --- |
@@ -178,15 +169,13 @@ Dependency manifests checked for newly added external packages: `Cargo.toml`, `p
 | Sensitive path | `+40` | `**/auth/**`, `**/migrations/**`, `.github/workflows/**`, `**/payments/**` + `.riskmap.toml` |
 | Blast radius (fan-in) | `+15` / `+30` | `5+` / `15+` incoming importers via `petgraph` |
 | Public API change | `+25` | Base vs. head `tree-sitter` exported signature diff |
-| Silent error / type bypass *(AI smell)* | `+25` | Empty catch/except/`if err != nil`, `.unwrap()`/`.expect()`, `@ts-ignore`, `# type: ignore`, `#[allow(...)]`, `//nolint` |
-| New external dependency *(AI smell)* | `+25` | Added to `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml` |
-| Scope creep *(AI smell)* | `+20` | Disconnected from main connected component of PR import graph |
-| Logic buried in refactor *(AI smell)* | `+20` | Git rename (`-M`) with `< 95%` similarity |
-| Deleted tests *(AI smell)* | `+20` | Net-negative test diff without matching source deletion |
+| Silent error / type bypass (AI smell) | `+25` | Empty catch/except/`if err != nil`, `.unwrap()`/`.expect()`, `@ts-ignore`, `# type: ignore`, `#[allow(...)]`, `//nolint` |
+| New external dependency (AI smell) | `+25` | Added to `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml` |
+| Scope creep (AI smell) | `+20` | Disconnected from main connected component of PR import graph |
+| Logic buried in refactor (AI smell) | `+20` | Git rename (`-M`) with `< 95%` similarity |
+| Deleted tests (AI smell) | `+20` | Net-negative test diff without matching source deletion |
 
-Default tiers: **Read Closely** (`≥ 50`), **Skim** (`20–49`), **Probably Safe** (`< 20`).
-
----
+Default tiers are Read Closely (`≥ 50`), Skim (`20–49`), and Probably Safe (`< 20`).
 
 ## Configuration (`.riskmap.toml`)
 
@@ -205,9 +194,7 @@ fold_threshold = 12
 max_nodes = 12
 ```
 
----
-
-## Post-MVP Roadmap (v0.2+)
+## Roadmap (v0.2+)
 
 - Optional BYO-key LLM summary (`--summarize`) scoped strictly to `Read Closely` files
 - `riskmap init` to scaffold `.riskmap.toml` and `.github/workflows/riskmap.yml`
