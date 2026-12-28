@@ -8,6 +8,7 @@ pub fn render_html(report: &AnalysisReport) -> String {
             .replace('<', "&lt;")
             .replace('>', "&gt;")
             .replace('"', "&quot;")
+            .replace('\'', "&#39;")
     };
 
     let mut cards = String::new();

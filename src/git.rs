@@ -7,7 +7,28 @@ use anyhow::{bail, Context, Result};
 
 use crate::types::{DiffFile, FileStatus};
 
+pub fn resolve_commit(repo_path: &Path, git_ref: &str) -> Result<String> {
+    if git_ref.starts_with('-') {
+        bail!("invalid git ref `{git_ref}`: refs cannot start with '-'");
+    }
+    let target = format!("{git_ref}^{{commit}}");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["rev-parse", "--verify", "--end-of-options", &target])
+        .output()
+        .with_context(|| format!("failed to resolve git ref `{git_ref}`"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("invalid git ref `{git_ref}`: {}", stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 pub fn parse_diff(repo_path: &Path, base: &str, head: &str) -> Result<Vec<DiffFile>> {
+    if base.starts_with('-') || head.starts_with('-') {
+        bail!("invalid git ref: refs cannot start with '-'");
+    }
     let name_status_out = run_git_bytes(
         repo_path,
         &[
@@ -19,6 +40,7 @@ pub fn parse_diff(repo_path: &Path, base: &str, head: &str) -> Result<Vec<DiffFi
             "-z",
             base,
             head,
+            "--",
         ],
     )?;
 
@@ -56,6 +78,7 @@ pub fn parse_diff(repo_path: &Path, base: &str, head: &str) -> Result<Vec<DiffFi
             "-z",
             base,
             head,
+            "--",
         ],
     )?;
     for (path, additions, deletions) in parse_numstat_z(&numstat_out) {
@@ -76,6 +99,7 @@ pub fn parse_diff(repo_path: &Path, base: &str, head: &str) -> Result<Vec<DiffFi
             "--no-color",
             base,
             head,
+            "--",
         ],
     )?;
     let patch_text = String::from_utf8_lossy(&patch_out);
@@ -89,6 +113,9 @@ pub fn parse_diff(repo_path: &Path, base: &str, head: &str) -> Result<Vec<DiffFi
 }
 
 pub fn list_repo_files(repo_path: &Path, git_ref: &str) -> Result<Vec<String>> {
+    if git_ref.starts_with('-') {
+        bail!("invalid git ref `{git_ref}`: refs cannot start with '-'");
+    }
     let out = run_git_bytes(
         repo_path,
         &[
@@ -113,7 +140,16 @@ pub fn read_files_at_ref(
     git_ref: &str,
     paths: &[String],
 ) -> Result<HashMap<String, String>> {
-    if paths.is_empty() {
+    if git_ref.starts_with('-') {
+        bail!("invalid git ref `{git_ref}`: refs cannot start with '-'");
+    }
+    // Skip paths containing newlines to prevent desynchronizing cat-file --batch framing
+    let safe_paths: Vec<String> = paths
+        .iter()
+        .filter(|p| !p.contains('\n') && !p.contains('\r'))
+        .cloned()
+        .collect();
+    if safe_paths.is_empty() {
         return Ok(HashMap::new());
     }
 
@@ -123,7 +159,7 @@ pub fn read_files_at_ref(
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .with_context(|| "failed to spawn git cat-file --batch")?;
 
@@ -136,7 +172,10 @@ pub fn read_files_at_ref(
         .take()
         .context("missing stdout for git cat-file")?;
 
-    let queries: Vec<String> = paths.iter().map(|p| format!("{git_ref}:{p}\n")).collect();
+    let queries: Vec<String> = safe_paths
+        .iter()
+        .map(|p| format!("{git_ref}:{p}\n"))
+        .collect();
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
         for q in &queries {
             stdin.write_all(q.as_bytes())?;
@@ -149,7 +188,7 @@ pub fn read_files_at_ref(
     let mut header = String::new();
     let mut contents = HashMap::new();
 
-    for path in paths {
+    for path in &safe_paths {
         header.clear();
         let n = reader
             .read_line(&mut header)
@@ -187,7 +226,10 @@ pub fn read_files_at_ref(
         }
     }
 
-    let _ = writer.join();
+    match writer.join() {
+        Ok(res) => res.context("failed writing queries to git cat-file --batch")?,
+        Err(_) => bail!("git cat-file writer thread panicked"),
+    }
     let status = child.wait().context("failed waiting for git cat-file")?;
     if !status.success() {
         bail!("git cat-file --batch exited with status {status}");
@@ -434,5 +476,14 @@ index 111..222 100644
             f.added_lines,
             vec![(12, "// @ts-ignore".into()), (13, "return false;".into())]
         );
+    }
+
+    #[test]
+    fn rejects_flag_like_git_refs() {
+        let p = Path::new(".");
+        assert!(resolve_commit(p, "--output=/tmp/pwn").is_err());
+        assert!(parse_diff(p, "--ext-diff", "HEAD").is_err());
+        assert!(list_repo_files(p, "--help").is_err());
+        assert!(read_files_at_ref(p, "-v", &["README.md".into()]).is_err());
     }
 }

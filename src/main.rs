@@ -1,11 +1,12 @@
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use riskmap::analyze_repo_with_diff;
-use riskmap::config::{Config, PolicyConfig};
+use riskmap::config::{CompiledConfig, Config, PolicyConfig};
+use riskmap::git::resolve_commit;
 use riskmap::github::{create_check_run, upsert_pr_comment, UpsertOutcome};
 use riskmap::init::run_init;
 use riskmap::llm::{resolve_llm_request, summarize_read_closely};
@@ -199,50 +200,57 @@ fn resolve_refs(
     base: Option<&str>,
     head: Option<&str>,
 ) -> Result<(String, String)> {
-    if let (Some(b), Some(h)) = (base, head) {
-        return Ok((b.to_string(), h.to_string()));
-    }
-    if let Some(r) = range {
+    let (range_base, range_head) = if let Some(r) = range {
         let (b, h) = r
             .split_once("...")
             .or_else(|| r.split_once(".."))
             .ok_or_else(|| anyhow::anyhow!("invalid git range `{r}`; expected `<base>..<head>`"))?;
-        let b = if b.is_empty() { "HEAD~1" } else { b };
-        let h = if h.is_empty() { "HEAD" } else { h };
-        return Ok((b.to_string(), h.to_string()));
-    }
+        (
+            if b.is_empty() { None } else { Some(b) },
+            if h.is_empty() { None } else { Some(h) },
+        )
+    } else {
+        (None, None)
+    };
     Ok((
-        base.unwrap_or("HEAD~1").to_string(),
-        head.unwrap_or("HEAD").to_string(),
+        base.or(range_base).unwrap_or("HEAD~1").to_string(),
+        head.or(range_head).unwrap_or("HEAD").to_string(),
     ))
 }
 
-fn merge_policy(
-    base: &PolicyConfig,
-    fail_on_secrets: bool,
-    fail_on_smells: bool,
-    max_risk: Option<u32>,
-) -> PolicyConfig {
-    PolicyConfig {
-        fail_on_secrets: base.fail_on_secrets || fail_on_secrets,
-        fail_on_smells: base.fail_on_smells || fail_on_smells,
-        max_risk_score: max_risk.or(base.max_risk_score),
+fn maybe_summarize(
+    summarize: bool,
+    llm_provider: Option<&str>,
+    llm_model: Option<&str>,
+    cfg: &CompiledConfig,
+    report: &mut riskmap::types::AnalysisReport,
+    diff_files: &[riskmap::types::DiffFile],
+) -> Result<()> {
+    if !summarize {
+        return Ok(());
+    }
+    let req = resolve_llm_request(
+        llm_provider.or(cfg.llm().provider.as_deref()),
+        llm_model.or(cfg.llm().model.as_deref()),
+        cfg.llm().max_diff_bytes,
+    )?;
+    report.llm_summary = summarize_read_closely(&req, report, diff_files)?;
+    Ok(())
+}
+
+fn finish_with_policy(violations: &[String]) -> ExitCode {
+    if violations.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        for v in violations {
+            eprintln!("{v}");
+        }
+        ExitCode::from(2)
     }
 }
 
 fn resolve_head_sha(repo_path: &std::path::Path, head_ref: &str) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo_path)
-        .args(["rev-parse", head_ref])
-        .output()?;
-    if !out.status.success() {
-        bail!(
-            "failed to resolve SHA for `{head_ref}`: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    resolve_commit(repo_path, head_ref)
 }
 
 fn main() -> ExitCode {
@@ -280,14 +288,14 @@ fn run() -> Result<ExitCode> {
             let (mut report, diff_files) =
                 analyze_repo_with_diff(&repo_path, &base_ref, &head_ref, &cfg)?;
 
-            if summarize {
-                let req = resolve_llm_request(
-                    llm_provider.as_deref().or(cfg.llm().provider.as_deref()),
-                    llm_model.as_deref().or(cfg.llm().model.as_deref()),
-                    cfg.llm().max_diff_bytes,
-                )?;
-                report.llm_summary = summarize_read_closely(&req, &report, &diff_files)?;
-            }
+            maybe_summarize(
+                summarize,
+                llm_provider.as_deref(),
+                llm_model.as_deref(),
+                &cfg,
+                &mut report,
+                &diff_files,
+            )?;
 
             let rendered = match format {
                 OutputFormat::Markdown => render_markdown(&report),
@@ -298,14 +306,13 @@ fn run() -> Result<ExitCode> {
             };
             print!("{rendered}");
 
-            let policy = merge_policy(cfg.policy(), fail_on_secrets, fail_on_smells, max_risk);
+            let policy = PolicyConfig {
+                fail_on_secrets: cfg.policy().fail_on_secrets || fail_on_secrets,
+                fail_on_smells: cfg.policy().fail_on_smells || fail_on_smells,
+                max_risk_score: max_risk.or(cfg.policy().max_risk_score),
+            };
             let violations = evaluate_policy(&report, &policy);
-            if !violations.is_empty() {
-                for v in &violations {
-                    eprintln!("{v}");
-                }
-                return Ok(ExitCode::from(2));
-            }
+            return Ok(finish_with_policy(&violations));
         }
         Commands::Comment {
             repo,
@@ -329,28 +336,26 @@ fn run() -> Result<ExitCode> {
             let cfg = Config::load(&repo_path, config.as_deref())?.compile()?;
             let (mut report, diff_files) = analyze_repo_with_diff(&repo_path, &base, &head, &cfg)?;
 
-            if summarize {
-                let req = resolve_llm_request(
-                    llm_provider.as_deref().or(cfg.llm().provider.as_deref()),
-                    llm_model.as_deref().or(cfg.llm().model.as_deref()),
-                    cfg.llm().max_diff_bytes,
-                )?;
-                report.llm_summary = summarize_read_closely(&req, &report, &diff_files)?;
-            }
+            maybe_summarize(
+                summarize,
+                llm_provider.as_deref(),
+                llm_model.as_deref(),
+                &cfg,
+                &mut report,
+                &diff_files,
+            )?;
 
-            let policy = merge_policy(cfg.policy(), fail_on_secrets, fail_on_smells, max_risk);
+            let policy = PolicyConfig {
+                fail_on_secrets: cfg.policy().fail_on_secrets || fail_on_secrets,
+                fail_on_smells: cfg.policy().fail_on_smells || fail_on_smells,
+                max_risk_score: max_risk.or(cfg.policy().max_risk_score),
+            };
             let violations = evaluate_policy(&report, &policy);
             let body = render_markdown(&report);
 
             if dry_run {
                 print!("{body}");
-                if !violations.is_empty() {
-                    for v in &violations {
-                        eprintln!("{v}");
-                    }
-                    return Ok(ExitCode::from(2));
-                }
-                return Ok(ExitCode::SUCCESS);
+                return Ok(finish_with_policy(&violations));
             }
 
             let Some(token) = token.filter(|t| !t.is_empty()) else {
@@ -379,12 +384,7 @@ fn run() -> Result<ExitCode> {
                 );
             }
 
-            if !violations.is_empty() {
-                for v in &violations {
-                    eprintln!("{v}");
-                }
-                return Ok(ExitCode::from(2));
-            }
+            return Ok(finish_with_policy(&violations));
         }
         Commands::Init { repo_path, force } => {
             let res = run_init(&repo_path, force)?;

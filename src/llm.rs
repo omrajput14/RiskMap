@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use serde_json::json;
 
+use crate::ast::secrets::scan_added_lines;
 use crate::types::{AnalysisReport, DiffFile, LlmSummary, RiskTier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,9 +141,23 @@ pub fn summarize_read_closely(
             prompt.push_str(&format!("  Signal: {}\n", sig.reason));
         }
         if let Some(df) = diff_by_path.get(f.path.as_str()) {
+            let redacted_added: HashSet<usize> = scan_added_lines(&df.added_lines)
+                .into_iter()
+                .map(|s| s.line)
+                .collect();
+            let redacted_deleted: HashSet<usize> = scan_added_lines(&df.deleted_lines)
+                .into_iter()
+                .map(|s| s.line)
+                .collect();
+
             prompt.push_str("  Diff:\n");
             for (line, text) in &df.deleted_lines {
-                let entry = format!("    -{line}: {text}\n");
+                let safe_text = if redacted_deleted.contains(line) {
+                    "[REDACTED SECRET]"
+                } else {
+                    text.as_str()
+                };
+                let entry = format!("    -{line}: {safe_text}\n");
                 if diff_bytes + entry.len() > req.max_diff_bytes {
                     prompt.push_str("    ... (diff truncated)\n");
                     break;
@@ -150,7 +166,12 @@ pub fn summarize_read_closely(
                 prompt.push_str(&entry);
             }
             for (line, text) in &df.added_lines {
-                let entry = format!("    +{line}: {text}\n");
+                let safe_text = if redacted_added.contains(line) {
+                    "[REDACTED SECRET]"
+                } else {
+                    text.as_str()
+                };
+                let entry = format!("    +{line}: {safe_text}\n");
                 if diff_bytes + entry.len() > req.max_diff_bytes {
                     prompt.push_str("    ... (diff truncated)\n");
                     break;
@@ -162,7 +183,10 @@ pub fn summarize_read_closely(
         prompt.push('\n');
     }
 
-    let client = Client::new();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .context("failed to build LLM HTTP client")?;
     let text = match req.provider {
         LlmProvider::OpenAi => call_openai(&client, req, &prompt)?,
         LlmProvider::Anthropic => call_anthropic(&client, req, &prompt)?,
@@ -250,10 +274,7 @@ fn call_gemini(client: &Client, req: &LlmRequest, prompt: &str) -> Result<String
         .as_deref()
         .unwrap_or("https://generativelanguage.googleapis.com")
         .trim_end_matches('/');
-    let url = format!(
-        "{base}/v1beta/models/{}:generateContent?key={}",
-        req.model, req.api_key
-    );
+    let url = format!("{base}/v1beta/models/{}:generateContent", req.model);
     let body = json!({
         "contents": [
             { "parts": [{ "text": prompt }] }
@@ -261,6 +282,7 @@ fn call_gemini(client: &Client, req: &LlmRequest, prompt: &str) -> Result<String
     });
     let resp = client
         .post(&url)
+        .header("x-goog-api-key", &req.api_key)
         .json(&body)
         .send()
         .context("Gemini API request failed")?;

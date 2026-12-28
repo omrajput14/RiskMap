@@ -169,11 +169,15 @@ fn collect_exports(root: Node<'_>, source: &str, out: &mut Vec<ExportedSymbol>) 
 }
 
 fn has_cfg_test_attr(node: Node<'_>, source: &[u8]) -> bool {
+    let is_fn = node.kind() == "function_item";
     let mut prev = node.prev_named_sibling();
     while let Some(sib) = prev {
         if sib.kind() == "attribute_item" {
             let text = node_text(sib, source).replace(' ', "");
-            if text.contains("cfg(test)") {
+            if text.contains("cfg(test)")
+                || text.contains("cfg(all(test,")
+                || (is_fn && (text == "#[test]" || text.ends_with("::test]")))
+            {
                 return true;
             }
             prev = sib.prev_named_sibling();
@@ -310,5 +314,30 @@ pub fn run(r: Result<(), ()>) {
             .smells
             .iter()
             .any(|s| s.description.contains("empty `Err")));
+    }
+
+    #[test]
+    fn skips_standalone_test_fn_unwrap() {
+        let src = r#"
+#[test]
+fn standalone_check() {
+    let v: Option<i32> = Some(1);
+    assert_eq!(v.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn async_check() {
+    let v: Option<i32> = Some(2);
+    assert_eq!(v.unwrap(), 2);
+}
+
+pub fn prod() -> i32 {
+    Some(3).unwrap()
+}
+"#;
+        let added: HashSet<usize> = [5, 11, 15].into_iter().collect();
+        let res = analyze(src, &added, false);
+        assert_eq!(res.smells.len(), 1);
+        assert_eq!(res.smells[0].line, 15);
     }
 }
