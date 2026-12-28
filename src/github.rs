@@ -81,7 +81,10 @@ fn build_client(token: &str) -> Result<Client> {
         ACCEPT,
         HeaderValue::from_static("application/vnd.github+json"),
     );
-    headers.insert(USER_AGENT, HeaderValue::from_static("riskmap/1.0.0"));
+    headers.insert(
+        USER_AGENT,
+        HeaderValue::from_static(concat!("riskmap/", env!("CARGO_PKG_VERSION"))),
+    );
     headers.insert(
         "X-GitHub-Api-Version",
         HeaderValue::from_static("2022-11-28"),
