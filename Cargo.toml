@@ -1,6 +1,6 @@
 [package]
 name = "riskmap"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "PR comprehension, change-propagation Mermaid map, and explainable risk & AI-smell triage"
 license = "MIT"
