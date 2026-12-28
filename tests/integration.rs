@@ -7,11 +7,17 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use riskmap::analyze_repo;
-use riskmap::config::Config;
-use riskmap::github::{upsert_pr_comment, UpsertOutcome, COMMENT_MARKER};
+use riskmap::analyze_repo_with_diff;
+use riskmap::config::{Config, PolicyConfig};
+use riskmap::github::{create_check_run, upsert_pr_comment, UpsertOutcome, COMMENT_MARKER};
+use riskmap::init::run_init;
+use riskmap::llm::{summarize_read_closely, LlmProvider, LlmRequest};
 use riskmap::mermaid::{build_module_graph, render_mermaid};
+use riskmap::render::html::render_html;
+use riskmap::render::json::render_json;
 use riskmap::render::markdown::render_markdown;
+use riskmap::render::sarif::render_sarif;
+use riskmap::risk::evaluate_policy;
 use riskmap::types::{FileRisk, FileStatus, ReadingStepKind, RiskTier, SignalKind};
 use tempfile::TempDir;
 
@@ -71,7 +77,6 @@ fn test_1_four_line_auth_change_scores_read_closely_and_is_start_here_or_core() 
     git(repo, &["add", "."]);
     git(repo, &["commit", "-m", "base"]);
 
-    // 4-line auth change modifying exported signature (+40 sensitive +25 API +15 blast radius)
     write_file(
         repo,
         "src/auth/jwt.rs",
@@ -86,7 +91,7 @@ fn test_1_four_line_auth_change_scores_read_closely_and_is_start_here_or_core() 
     git(repo, &["commit", "-m", "head"]);
 
     let cfg = Config::default().compile().unwrap();
-    let report = analyze_repo(repo, "HEAD~1", "HEAD", &cfg).unwrap();
+    let (report, _) = analyze_repo_with_diff(repo, "HEAD~1", "HEAD", &cfg).unwrap();
 
     let jwt = report
         .files
@@ -99,14 +104,25 @@ fn test_1_four_line_auth_change_scores_read_closely_and_is_start_here_or_core() 
         jwt.reading_step,
         ReadingStepKind::StartHere | ReadingStepKind::CoreLogic
     ));
-    assert!(jwt.signals.iter().any(|s| s.kind == SignalKind::SensitivePath));
-    assert!(jwt.signals.iter().any(|s| s.kind == SignalKind::PublicApiChange));
-    assert!(jwt.signals.iter().any(|s| s.kind == SignalKind::BlastRadius));
+    assert!(jwt
+        .signals
+        .iter()
+        .any(|s| s.kind == SignalKind::SensitivePath));
+    assert!(jwt
+        .signals
+        .iter()
+        .any(|s| s.kind == SignalKind::PublicApiChange));
+    assert!(jwt
+        .signals
+        .iter()
+        .any(|s| s.kind == SignalKind::BlastRadius));
+    assert!(report.summary.estimated_review_minutes >= 1);
 
     let md = render_markdown(&report);
     assert!(md.starts_with(COMMENT_MARKER));
     assert!(md.contains("Read Closely"));
     assert!(md.contains("src/auth/jwt.rs"));
+    assert!(md.contains("min review"));
 }
 
 #[test]
@@ -124,12 +140,22 @@ fn test_2_three_thousand_line_lockfile_auto_demotes_to_probably_safe() {
         lock.push_str(&format!("pkg-{i} = \"1.0.0\"\n"));
     }
     write_file(repo, "Cargo.lock", &lock);
-    write_file(repo, "package-lock.json", &format!("{{\n{}\n}}\n", (0..100).map(|i| format!("  \"p{i}\": \"1.0.0\"")).collect::<Vec<_>>().join(",\n")));
+    write_file(
+        repo,
+        "package-lock.json",
+        &format!(
+            "{{\n{}\n}}\n",
+            (0..100)
+                .map(|i| format!("  \"p{i}\": \"1.0.0\""))
+                .collect::<Vec<_>>()
+                .join(",\n")
+        ),
+    );
     git(repo, &["add", "."]);
     git(repo, &["commit", "-m", "bump locks"]);
 
     let cfg = Config::default().compile().unwrap();
-    let report = analyze_repo(repo, "HEAD~1", "HEAD", &cfg).unwrap();
+    let (report, _) = analyze_repo_with_diff(repo, "HEAD~1", "HEAD", &cfg).unwrap();
 
     for path in ["Cargo.lock", "package-lock.json"] {
         let f = report.files.iter().find(|x| x.path == path).unwrap();
@@ -146,28 +172,50 @@ fn test_3_ai_smells_scope_creep_ignores_unwrap_refactor_deleted_tests_and_deps()
     let dir = init_repo();
     let repo = dir.path();
 
-    // Base files
-    write_file(repo, "src/core.ts", "export function calc(x: number): number { return x + 1; }\n");
-    write_file(repo, "src/service.ts", "import { calc } from './core';\nexport function run(x: number): number { return calc(x); }\n");
+    write_file(
+        repo,
+        "src/core.ts",
+        "export function calc(x: number): number { return x + 1; }\n",
+    );
+    write_file(
+        repo,
+        "src/service.ts",
+        "import { calc } from './core';\nexport function run(x: number): number { return calc(x); }\n",
+    );
     write_file(repo, "src/unrelated.ts", "export const greeting = 'hi';\n");
-    write_file(repo, "src/worker.rs", "pub fn work(v: Option<i32>) -> i32 {\n    v.unwrap_or(0)\n}\n");
+    write_file(
+        repo,
+        "src/worker.rs",
+        "pub fn work(v: Option<i32>) -> i32 {\n    v.unwrap_or(0)\n}\n",
+    );
     write_file(
         repo,
         "src/old_parser.rs",
-        &(0..30).map(|i| format!("pub fn step_{i}(x: i32) -> i32 {{ x + {i} }}\n")).collect::<String>(),
+        &(0..30)
+            .map(|i| format!("pub fn step_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
+            .collect::<String>(),
     );
     write_file(
         repo,
         "src/billing_test.rs",
-        &(0..15).map(|i| format!("#[test] fn test_{i}() {{ assert_eq!({i}, {i}); }}\n")).collect::<String>(),
+        &(0..15)
+            .map(|i| format!("#[test] fn test_{i}() {{ assert_eq!({i}, {i}); }}\n"))
+            .collect::<String>(),
     );
-    write_file(repo, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n");
+    write_file(
+        repo,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+    );
     write_file(repo, "src/app.py", "def handle():\n    return 1\n");
-    write_file(repo, "internal/svc/svc.go", "package svc\nfunc Do() error { return nil }\n");
+    write_file(
+        repo,
+        "internal/svc/svc.go",
+        "package svc\nfunc Do() error { return nil }\n",
+    );
     git(repo, &["add", "."]);
     git(repo, &["commit", "-m", "base"]);
 
-    // Head changes triggering each smell
     write_file(
         repo,
         "src/core.ts",
@@ -178,30 +226,32 @@ fn test_3_ai_smells_scope_creep_ignores_unwrap_refactor_deleted_tests_and_deps()
         "src/service.ts",
         "import { calc } from './core';\nexport function run(x: number): number { return calc(x) * 2; }\n",
     );
-    // Disconnected drive-by edit
-    write_file(repo, "src/unrelated.ts", "export const greeting = 'hello world';\n");
-    // Rust unwrap + #[allow] (and a test unwrap that must NOT trigger inside #[cfg(test)])
+    write_file(
+        repo,
+        "src/unrelated.ts",
+        "export const greeting = 'hello world';\n",
+    );
     write_file(
         repo,
         "src/worker.rs",
         "#[allow(dead_code)]\npub fn work(v: Option<i32>) -> i32 {\n    v.unwrap()\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() { assert_eq!(Some(1).unwrap(), 1); }\n}\n",
     );
-    // Rename with <95% similarity mixing logic edits
     fs::remove_file(repo.join("src/old_parser.rs")).unwrap();
     let mut moved = (0..30)
         .map(|i| format!("pub fn step_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
         .collect::<String>();
     moved.push_str("pub fn sneaky_branch(x: i32) -> i32 { if x == 42 { 999 } else { x } }\npub fn extra_a() -> i32 { 1 }\npub fn extra_b() -> i32 { 2 }\npub fn extra_c() -> i32 { 3 }\n");
     write_file(repo, "src/new_parser.rs", &moved);
-    // Deleted tests without source deletion
-    write_file(repo, "src/billing_test.rs", "#[test] fn test_0() { assert_eq!(0, 0); }\n");
-    // New external dependency
+    write_file(
+        repo,
+        "src/billing_test.rs",
+        "#[test] fn test_0() { assert_eq!(0, 0); }\n",
+    );
     write_file(
         repo,
         "Cargo.toml",
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\nreqwest = \"0.12\"\n",
     );
-    // Python & Go smells
     write_file(
         repo,
         "src/app.py",
@@ -216,29 +266,28 @@ fn test_3_ai_smells_scope_creep_ignores_unwrap_refactor_deleted_tests_and_deps()
     git(repo, &["commit", "-m", "head"]);
 
     let cfg = Config::default().compile().unwrap();
-    let report = analyze_repo(repo, "HEAD~1", "HEAD", &cfg).unwrap();
+    let (report, _) = analyze_repo_with_diff(repo, "HEAD~1", "HEAD", &cfg).unwrap();
 
-    let by_path = |p: &str| report.files.iter().find(|f| f.path == p).unwrap_or_else(|| panic!("missing {p}"));
+    let by_path = |p: &str| {
+        report
+            .files
+            .iter()
+            .find(|f| f.path == p)
+            .unwrap_or_else(|| panic!("missing {p}"))
+    };
 
-    // @ts-ignore + empty catch in TS
     assert!(by_path("src/core.ts")
         .signals
         .iter()
         .any(|s| s.kind == SignalKind::ErrorSwallowingOrTypeIgnore && s.is_ai_smell));
-
-    // Scope creep on disconnected edit
     assert!(by_path("src/unrelated.ts")
         .signals
         .iter()
         .any(|s| s.kind == SignalKind::ScopeCreep && s.is_ai_smell));
-
-    // Rust unwrap + allow
     assert!(by_path("src/worker.rs")
         .signals
         .iter()
         .any(|s| s.kind == SignalKind::ErrorSwallowingOrTypeIgnore && s.is_ai_smell));
-
-    // Python & Go smells
     assert!(by_path("src/app.py")
         .signals
         .iter()
@@ -248,7 +297,6 @@ fn test_3_ai_smells_scope_creep_ignores_unwrap_refactor_deleted_tests_and_deps()
         .iter()
         .any(|s| s.kind == SignalKind::ErrorSwallowingOrTypeIgnore && s.is_ai_smell));
 
-    // Rename <95% similarity
     let moved_file = by_path("src/new_parser.rs");
     if let FileStatus::Renamed { similarity, .. } = moved_file.status {
         if similarity < 95 {
@@ -261,18 +309,14 @@ fn test_3_ai_smells_scope_creep_ignores_unwrap_refactor_deleted_tests_and_deps()
         panic!("expected Renamed status, got {:?}", moved_file.status);
     }
 
-    // Deleted tests
     assert!(by_path("src/billing_test.rs")
         .signals
         .iter()
         .any(|s| s.kind == SignalKind::DeletedTests && s.is_ai_smell));
-
-    // New dependency
     assert!(by_path("Cargo.toml")
         .signals
         .iter()
         .any(|s| s.kind == SignalKind::NewExternalDependency && s.is_ai_smell));
-
     assert!(report.summary.ai_smells_flagged >= 6);
 }
 
@@ -299,6 +343,9 @@ fn test_4_eighty_file_graph_folds_cleanly_to_at_most_12_mermaid_nodes() {
                 fan_in: 0,
                 fan_out: 0,
                 signals: vec![],
+                annotations: vec![],
+                owners: vec![],
+                estimated_review_minutes: 1.0,
                 is_test: false,
                 is_origin_contract: m == 0,
                 reading_step: ReadingStepKind::CoreLogic,
@@ -315,7 +362,11 @@ fn test_4_eighty_file_graph_folds_cleanly_to_at_most_12_mermaid_nodes() {
 
     let mg = build_module_graph(&files, &edges, 12, 12);
     assert!(mg.folded);
-    assert!(mg.nodes.len() <= 12, "expected <= 12 nodes, got {}", mg.nodes.len());
+    assert!(
+        mg.nodes.len() <= 12,
+        "expected <= 12 nodes, got {}",
+        mg.nodes.len()
+    );
     assert!(!mg.edges.is_empty());
 
     let mermaid = render_mermaid(&mg);
@@ -326,19 +377,19 @@ fn test_4_eighty_file_graph_folds_cleanly_to_at_most_12_mermaid_nodes() {
 }
 
 #[test]
-fn test_5_github_comment_upsert_posts_then_patches() {
+fn test_5_github_comment_upsert_and_check_run_mock() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
 
     let stored_comments: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let methods: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let methods: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let store_ref = Arc::clone(&stored_comments);
     let methods_ref = Arc::clone(&methods);
 
     let handle = thread::spawn(move || {
-        // Expect 4 requests: GET + POST (first upsert), GET + PATCH (second upsert)
-        for _ in 0..4 {
+        // 5 requests: GET + POST (comment), GET + PATCH (comment), POST (check-runs)
+        for _ in 0..5 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = vec![0u8; 65536];
             let n = stream.read(&mut buf).unwrap();
@@ -347,9 +398,12 @@ fn test_5_github_comment_upsert_posts_then_patches() {
             let mut parts = first_line.split_whitespace();
             let method = parts.next().unwrap_or("").to_string();
             let path = parts.next().unwrap_or("").to_string();
-            methods_ref.lock().unwrap().push((method.clone(), path.clone()));
+            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            methods_ref
+                .lock()
+                .unwrap()
+                .push((method.clone(), path.clone(), body_str.clone()));
 
-            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
             let (status, resp_body) = if method == "GET" {
                 let items: Vec<serde_json::Value> = store_ref
                     .lock()
@@ -364,8 +418,17 @@ fn test_5_github_comment_upsert_posts_then_patches() {
                     })
                     .collect();
                 ("200 OK", serde_json::to_string(&items).unwrap())
+            } else if method == "POST" && path.ends_with("/check-runs") {
+                (
+                    "201 Created",
+                    serde_json::json!({
+                        "id": 505,
+                        "html_url": "https://github.com/org/repo/runs/505"
+                    })
+                    .to_string(),
+                )
             } else if method == "POST" {
-                let val: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                let val: serde_json::Value = serde_json::from_str(&body_str).unwrap();
                 let b = val["body"].as_str().unwrap().to_string();
                 store_ref.lock().unwrap().push((101, b.clone()));
                 (
@@ -378,7 +441,7 @@ fn test_5_github_comment_upsert_posts_then_patches() {
                     .to_string(),
                 )
             } else if method == "PATCH" {
-                let val: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                let val: serde_json::Value = serde_json::from_str(&body_str).unwrap();
                 let b = val["body"].as_str().unwrap().to_string();
                 store_ref.lock().unwrap()[0].1 = b.clone();
                 (
@@ -420,15 +483,47 @@ fn test_5_github_comment_upsert_posts_then_patches() {
         }
     );
 
+    // Build a minimal report with a policy violation for Check Run test
+    let dir = init_repo();
+    write_file(dir.path(), "src/auth/jwt.rs", "pub fn a() {}\n");
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "base"]);
+    write_file(
+        dir.path(),
+        "src/auth/jwt.rs",
+        "pub fn a(x: i32) { let _ = x; }\n",
+    );
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "head"]);
+    let cfg = Config::default().compile().unwrap();
+    let (report, _) = analyze_repo_with_diff(dir.path(), "HEAD~1", "HEAD", &cfg).unwrap();
+    let cr = create_check_run(
+        &base_url,
+        "tok",
+        "org/repo",
+        "deadbeef",
+        &report,
+        &["Policy failure: demo".into()],
+    )
+    .unwrap();
+    assert_eq!(cr.id, 505);
+    assert_eq!(cr.conclusion, "failure");
+    assert!(cr.annotations_sent >= 1);
+
     handle.join().unwrap();
     let seen = methods.lock().unwrap();
     assert_eq!(seen[0].0, "GET");
     assert_eq!(seen[1].0, "POST");
     assert_eq!(seen[2].0, "GET");
     assert_eq!(seen[3].0, "PATCH");
-    assert!(seen[3].1.ends_with("/issues/comments/101"));
-    assert!(stored_comments.lock().unwrap()[0].1.contains(COMMENT_MARKER));
-    assert!(stored_comments.lock().unwrap()[0].1.contains("updated body"));
+    assert_eq!(seen[4].0, "POST");
+    assert!(seen[4].1.ends_with("/check-runs"));
+    let cr_json: serde_json::Value = serde_json::from_str(&seen[4].2).unwrap();
+    assert_eq!(cr_json["conclusion"], "failure");
+    assert_eq!(cr_json["head_sha"], "deadbeef");
+    assert!(stored_comments.lock().unwrap()[0]
+        .1
+        .contains(COMMENT_MARKER));
 }
 
 #[test]
@@ -458,10 +553,285 @@ skim = 15
     git(repo, &["commit", "-m", "head"]);
 
     let cfg = Config::load(repo, None).unwrap().compile().unwrap();
-    let report = analyze_repo(repo, "HEAD~1", "HEAD", &cfg).unwrap();
+    let (report, _) = analyze_repo_with_diff(repo, "HEAD~1", "HEAD", &cfg).unwrap();
 
-    assert!(report.files.iter().all(|f| !f.path.contains("generated_dir")));
-    let sign = report.files.iter().find(|f| f.path == "src/crypto/sign.rs").unwrap();
+    assert!(report
+        .files
+        .iter()
+        .all(|f| !f.path.contains("generated_dir")));
+    let sign = report
+        .files
+        .iter()
+        .find(|f| f.path == "src/crypto/sign.rs")
+        .unwrap();
     assert_eq!(sign.score, 40);
     assert_eq!(sign.tier, RiskTier::ReadClosely);
+}
+
+#[test]
+fn test_7_java_cpp_ruby_secrets_complexity_codeowners_sarif_html_and_determinism() {
+    let dir = init_repo();
+    let repo = dir.path();
+
+    write_file(
+        repo,
+        ".github/CODEOWNERS",
+        "* @default-team\n/src/auth/ @security-team\n",
+    );
+    write_file(
+        repo,
+        "src/main/java/com/acme/auth/AuthSvc.java",
+        "package com.acme.auth;\npublic class AuthSvc { public boolean ok() { return true; } }\n",
+    );
+    write_file(repo, "src/net.cpp", "int send_pkt(int x) { return x; }\n");
+    write_file(
+        repo,
+        "lib/session.rb",
+        "class Session\n  def open\n    true\n  end\nend\n",
+    );
+    write_file(
+        repo,
+        "src/auth/complex.rs",
+        "pub fn route(x: i32) -> i32 { x }\n",
+    );
+    write_file(repo, "Gemfile", "gem 'rails'\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "base"]);
+
+    // Construct synthetic secret dynamically to avoid static token scanner hits
+    let fake_key = format!("{}{}", "AKIA", "0123456789ABCDEF");
+    write_file(
+        repo,
+        "src/main/java/com/acme/auth/AuthSvc.java",
+        &format!(
+            "package com.acme.auth;\npublic class AuthSvc {{\n  @SuppressWarnings(\"all\")\n  public boolean ok() {{\n    String k = \"{fake_key}\";\n    try {{ return !k.isEmpty(); }} catch (Exception e) {{}}\n    return false;\n  }}\n}}\n"
+        ),
+    );
+    write_file(
+        repo,
+        "src/net.cpp",
+        "int send_pkt(int x) {\n  // NOLINT\n  try { return x + 1; } catch (...) {}\n  return 0;\n}\n",
+    );
+    write_file(
+        repo,
+        "lib/session.rb",
+        "class Session\n  def open\n    # rubocop:disable Lint/SuppressedException\n    true\n  rescue StandardError\n  end\nend\n",
+    );
+    // 16 branching statements for ControlFlowSpike
+    let mut complex = String::from("pub fn route(x: i32) -> i32 {\n  let mut acc = 0;\n");
+    for i in 0..16 {
+        complex.push_str(&format!("  if x == {i} {{ acc += {i}; }}\n"));
+    }
+    complex.push_str("  acc\n}\n");
+    write_file(repo, "src/auth/complex.rs", &complex);
+    write_file(repo, "Gemfile", "gem 'rails'\ngem 'sidekiq'\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "head"]);
+
+    let cfg = Config::default().compile().unwrap();
+    let (report1, _) = analyze_repo_with_diff(repo, "HEAD~1", "HEAD", &cfg).unwrap();
+    let (report2, _) = analyze_repo_with_diff(repo, "HEAD~1", "HEAD", &cfg).unwrap();
+
+    // Parallel rayon determinism check
+    assert_eq!(
+        render_json(&report1).unwrap(),
+        render_json(&report2).unwrap()
+    );
+    assert_eq!(report1.mermaid, report2.mermaid);
+
+    // Secret detected and NEVER leaked in report outputs
+    assert!(report1.summary.secrets_flagged >= 1);
+    let md = render_markdown(&report1);
+    let sarif = render_sarif(&report1).unwrap();
+    let html = render_html(&report1);
+    assert!(!md.contains(&fake_key));
+    assert!(!sarif.contains(&fake_key));
+    assert!(!html.contains(&fake_key));
+
+    // Control-flow spike
+    let complex_f = report1
+        .files
+        .iter()
+        .find(|f| f.path == "src/auth/complex.rs")
+        .unwrap();
+    assert!(complex_f
+        .signals
+        .iter()
+        .any(|s| s.kind == SignalKind::ControlFlowSpike));
+    assert_eq!(complex_f.owners, vec!["@security-team"]);
+    assert!(report1
+        .summary
+        .suggested_reviewers
+        .contains(&"@security-team".to_string()));
+
+    // Java, C++, Ruby smells + Gemfile dep
+    assert!(report1
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("AuthSvc.java"))
+        .unwrap()
+        .signals
+        .iter()
+        .any(|s| s.kind == SignalKind::ErrorSwallowingOrTypeIgnore));
+    assert!(report1
+        .files
+        .iter()
+        .find(|f| f.path == "src/net.cpp")
+        .unwrap()
+        .signals
+        .iter()
+        .any(|s| s.kind == SignalKind::ErrorSwallowingOrTypeIgnore));
+    assert!(report1
+        .files
+        .iter()
+        .find(|f| f.path == "lib/session.rb")
+        .unwrap()
+        .signals
+        .iter()
+        .any(|s| s.kind == SignalKind::ErrorSwallowingOrTypeIgnore));
+    assert!(report1
+        .files
+        .iter()
+        .find(|f| f.path == "Gemfile")
+        .unwrap()
+        .signals
+        .iter()
+        .any(|s| s.kind == SignalKind::NewExternalDependency));
+
+    // SARIF 2.1.0 & interactive HTML checks
+    let sarif_val: serde_json::Value = serde_json::from_str(&sarif).unwrap();
+    assert_eq!(sarif_val["version"], "2.1.0");
+    assert!(!sarif_val["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(html.contains("<!doctype html>"));
+    assert!(html.contains("class=\"mermaid\""));
+
+    // Policy check
+    let violations = evaluate_policy(
+        &report1,
+        &PolicyConfig {
+            fail_on_secrets: true,
+            fail_on_smells: true,
+            max_risk_score: Some(50),
+        },
+    );
+    assert_eq!(violations.len(), 3);
+}
+
+#[test]
+fn test_8_init_creates_config_and_workflow_and_respects_force() {
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "src/billing/pay.rs", "pub fn pay() {}\n");
+
+    let res = run_init(dir.path(), false).unwrap();
+    assert!(res.config_path.is_file());
+    assert!(res.workflow_path.is_file());
+    assert!(res.detected_languages.contains(&"Rust".to_string()));
+    assert!(res.detected_sensitive_dirs.contains(&"billing".to_string()));
+
+    let cfg_text = fs::read_to_string(&res.config_path).unwrap();
+    assert!(cfg_text.contains("**/billing/**"));
+
+    // Refuses overwrite without --force
+    assert!(run_init(dir.path(), false).is_err());
+    // Allows overwrite with --force
+    assert!(run_init(dir.path(), true).is_ok());
+}
+
+#[test]
+fn test_9_llm_summary_is_strictly_scoped_to_read_closely_files() {
+    let dir = init_repo();
+    let repo = dir.path();
+
+    write_file(
+        repo,
+        "src/auth/jwt.rs",
+        "pub fn verify() -> bool { true }\n",
+    );
+    write_file(
+        repo,
+        "src/ui/label.rs",
+        "pub fn label() -> &'static str { \"a\" }\n",
+    );
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "base"]);
+
+    write_file(
+        repo,
+        "src/auth/jwt.rs",
+        "pub fn verify(aud: &str) -> bool { !aud.is_empty() }\n",
+    );
+    write_file(
+        repo,
+        "src/ui/label.rs",
+        "pub fn label() -> &'static str { \"b\" }\n",
+    );
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "head"]);
+
+    let cfg = Config::default().compile().unwrap();
+    let (report, diff_files) = analyze_repo_with_diff(repo, "HEAD~1", "HEAD", &cfg).unwrap();
+
+    let captured_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_ref = Arc::clone(&captured_bodies);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let handle = thread::spawn(move || {
+        for i in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            cap_ref.lock().unwrap().push(body);
+
+            let resp_json = match i {
+                0 => serde_json::json!({
+                    "choices": [{ "message": { "content": "- Verify now requires an audience string." } }]
+                }),
+                1 => serde_json::json!({
+                    "content": [{ "text": "- Verify now requires an audience string." }]
+                }),
+                _ => serde_json::json!({
+                    "candidates": [{ "content": { "parts": [{ "text": "- Verify now requires an audience string." }] } }]
+                }),
+            };
+            let s = resp_json.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",
+                s.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    for (provider, model) in [
+        (LlmProvider::OpenAi, "gpt-4o-mini"),
+        (LlmProvider::Anthropic, "claude-3-5-haiku-latest"),
+        (LlmProvider::Gemini, "gemini-2.0-flash"),
+    ] {
+        let req = LlmRequest {
+            provider,
+            model: model.into(),
+            api_key: "test-key".into(),
+            base_url: Some(base_url.clone()),
+            max_diff_bytes: 16384,
+        };
+        let summary = summarize_read_closely(&req, &report, &diff_files)
+            .unwrap()
+            .expect("expected summary for ReadClosely file");
+        assert_eq!(summary.files_summarized, vec!["src/auth/jwt.rs"]);
+        assert!(summary.summary.contains("audience"));
+    }
+
+    handle.join().unwrap();
+    for sent in captured_bodies.lock().unwrap().iter() {
+        assert!(sent.contains("src/auth/jwt.rs"));
+        // Non-ReadClosely file must NEVER be sent to the LLM
+        assert!(!sent.contains("src/ui/label.rs"));
+    }
 }

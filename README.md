@@ -1,16 +1,14 @@
 # RiskMap
 
-A fast, single-binary Rust CLI and GitHub Action that turns large pull requests into a **guided reading order**, a **change-propagation Mermaid map**, and an **explainable risk & AI-smell triage**—posted as one clean, self-updating PR comment.
+RiskMap is a single-binary Rust CLI and GitHub Action for reviewing large pull requests. It sorts changed files into a reading order from the import graph instead of alphabetical order, renders a Mermaid map of how changes propagate between modules, scores each file with explainable risk and AI-smell signals, estimates review time, and maps high-risk files to `CODEOWNERS`.
 
-- **Comprehension first**: Sort changed files by dependency flow (`Start Here` → `Core Logic` → `Ripple Effects`), not alphabetical order.
-- **Zero-LLM, 100% deterministic**: Runs in ~0.4–1s locally or in CI, costs nothing, never leaves your repo, and gives auditable reasons for every point scored.
-- **Single binary**: Works locally before you open a PR and in CI via a composite GitHub Action.
+In default mode it makes zero LLM calls, sends no code off the machine, and extracts imports across the repository in parallel with `rayon`. In CI it upserts one PR comment in place and can also publish a GitHub Check Run with inline annotations and policy gates.
 
----
+![RiskMap CLI demo](assets/demo.gif)
 
-## Real Output (`honojs/hono` `HEAD~20..HEAD`)
+## Real output (`honojs/hono` `HEAD~20..HEAD`)
 
-Captured directly with `./target/release/riskmap analyze --base HEAD~20 --head HEAD --format markdown` on a shallow clone of `honojs/hono` (**32 files changed, +1,243 / -774, 0.43s CPU / 1.04s wall**):
+Output captured from `./target/release/riskmap analyze --base HEAD~20 --head HEAD --format markdown` on a shallow clone of `honojs/hono` (32 files changed, +1,243 / -774, 0.43s CPU / 1.04s wall):
 
 <!-- riskmap-triage-comment -->
 ## RiskMap PR Triage
@@ -118,75 +116,90 @@ flowchart LR
 
 </details>
 
-*(Note: `HEAD~20..HEAD` spans 20 independent commits, so RiskMap flags the disjoint modules as disconnected from the `src/jsx` component, auto-demotes `pnpm-lock.yaml` and `docs/MIGRATION.md`, catches the `DefineHandler` signature change, and spots real empty `catch` blocks on `src/utils/stream.ts:9` and `src/client/fetch-result-please.ts:34`.)*
+That sample was recorded on an earlier build where test files were included in scope-creep checks; current builds exclude test files from connected-component drift. Because `HEAD~20..HEAD` spans 20 separate commits, RiskMap flags the unrelated source modules as disconnected from the `src/jsx` component, auto-demotes `pnpm-lock.yaml` and `docs/MIGRATION.md`, catches the `DefineHandler` signature change, and finds empty `catch` blocks at `src/utils/stream.ts:9` and `src/client/fetch-result-please.ts:34`.
 
----
-
-## GitHub Action (5 lines)
+## GitHub Action
 
 ```yaml
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
-- uses: riskmap/riskmap@v0.1.0
+- uses: omrajput14/readfirst@v1.0.0
   with:
     github-token: ${{ secrets.GITHUB_TOKEN }}
+    check-run: "true"
+    fail-on-secrets: "true"
 ```
 
-The composite action downloads the prebuilt release binary for Linux/macOS (`x86_64` / `aarch64`) and upserts a single PR comment marked with `<!-- riskmap-triage-comment -->` (PATCH on update, POST on first run).
+The composite action downloads the prebuilt binary for Linux or macOS (`x86_64` / `aarch64`), upserts one PR comment marked with `<!-- riskmap-triage-comment -->` (POST on the first run, PATCH on updates), and optionally creates a GitHub Check Run with up to 50 inline line annotations.
 
----
+Optional action inputs: `version`, `base`, `head`, `config`, `check-run`, `summarize`, `llm-provider`, `llm-model`, `fail-on-secrets`, `fail-on-smells`, and `max-risk`.
 
-## Local CLI Usage
+## CLI usage
 
 ```bash
 # Build from source
 cargo build --release
 
-# Analyze a branch range locally
-riskmap analyze main..HEAD
+# Scaffold .riskmap.toml and .github/workflows/riskmap.yml
+riskmap init
 
-# Explicit refs + output format (terminal | markdown | json)
-riskmap analyze --base origin/main --head HEAD --format markdown
-riskmap analyze --base HEAD~1 --head HEAD --format json
+# Analyze a branch range locally (terminal | markdown | json | html | sarif)
+riskmap analyze main..HEAD
+riskmap analyze --base origin/main --head HEAD --format html > report.html
+riskmap analyze --base origin/main --head HEAD --format sarif > riskmap.sarif
+riskmap analyze main..HEAD --color always --fail-on-secrets
+
+# Opt-in LLM summary scoped strictly to Read Closely files
+OPENAI_API_KEY=sk-... riskmap analyze main..HEAD --summarize
+ANTHROPIC_API_KEY=sk-ant-... riskmap analyze main..HEAD --summarize --llm-provider anthropic
+GEMINI_API_KEY=... riskmap analyze main..HEAD --summarize --llm-provider gemini
 
 # Preview a PR comment without calling GitHub
 riskmap comment --repo owner/repo --pr 42 --base origin/main --head HEAD --dry-run
 
-# Upsert the PR comment (reads GITHUB_TOKEN)
-GITHUB_TOKEN=ghp_... riskmap comment --repo owner/repo --pr 42 --base origin/main --head HEAD
+# Upsert comment + post Check Run annotations
+GITHUB_TOKEN=ghp_... riskmap comment --repo owner/repo --pr 42 --base origin/main --head HEAD --check-run
 ```
 
----
+## Supported languages and manifests
 
-## Supported Languages (v0.1)
+RiskMap parses these languages with `tree-sitter`:
 
-Parsed with `tree-sitter`:
-- **TypeScript / TSX / JavaScript** (imports, re-exports, `require()`, exported signatures, empty `catch`, `@ts-ignore` / `@ts-expect-error` / `@ts-nocheck`)
-- **Rust** (`use` trees & `mod foo;`, bare `pub` signatures, `.unwrap()`/`.expect()` outside `#[cfg(test)]`, `#[allow(...)]`, empty `Err(...) => {}`)
-- **Python** (`import` / `from ... import`, public top-level `def`/`class`, `except: pass`/`...`, `# type: ignore`)
-- **Go** (`import` specs, exported uppercase funcs/methods/types, empty `if err != nil {}`, `//nolint`)
+- TypeScript, TSX, and JavaScript: imports, re-exports, `require()`, exported signatures, empty `catch` blocks, and `@ts-ignore` / `@ts-expect-error` / `@ts-nocheck`.
+- Rust: `use` trees and `mod foo;` declarations, bare `pub` signatures, `.unwrap()` and `.expect()` outside `#[cfg(test)]`, `#[allow(...)]`, and empty `Err(...) => {}` arms.
+- Python: `import` and `from ... import`, public top-level `def` and `class`, `except: pass` / `...`, and `# type: ignore`.
+- Go: `import` specs, exported uppercase funcs, methods, and types, empty `if err != nil {}` blocks, and `//nolint`.
+- Java: `import` declarations, `public` classes, interfaces, enums, records, and methods, empty `catch` blocks, and `@SuppressWarnings`.
+- C and C++: local `#include "..."` directives, top-level classes, structs, enums, functions, and prototypes, empty `catch` blocks, `// NOLINT`, and warning-suppression pragmas.
+- Ruby: `require` and `require_relative`, modules, classes, and public methods, empty `rescue` blocks, and `# rubocop:disable`.
 
-Dependency manifests checked for newly added external packages: `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`.
+It checks these manifests for newly added external dependencies: `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`, `Gemfile`, `pom.xml`, `build.gradle` / `build.gradle.kts`, and `requirements.txt`.
 
----
-
-## Scoring & Signals
+## Scoring and signals
 
 | Signal | Points | Notes |
 | --- | :---: | --- |
-| Auto-demote | `0` | Lockfiles, snapshots (`*.snap`), generated files, `*.md`, test fixtures |
-| Sensitive path | `+40` | `**/auth/**`, `**/migrations/**`, `.github/workflows/**`, `**/payments/**` + `.riskmap.toml` |
+| Auto-demote | `0` | Lockfiles (including `Gemfile.lock`), snapshots (`*.snap`), generated files, `*.md`, test fixtures |
+| Hardcoded secret (AI smell) | `+45` | AWS keys, GitHub tokens, PEM headers, Stripe live keys, OpenAI/Anthropic keys, Slack tokens; matched values are never printed or stored |
+| Sensitive path | `+40` | `**/auth/**`, `**/migrations/**`, `.github/workflows/**`, `**/payments/**` plus `.riskmap.toml` rules |
 | Blast radius (fan-in) | `+15` / `+30` | `5+` / `15+` incoming importers via `petgraph` |
 | Public API change | `+25` | Base vs. head `tree-sitter` exported signature diff |
-| Silent error / type bypass *(AI smell)* | `+25` | Empty catch/except/`if err != nil`, `.unwrap()`/`.expect()`, `@ts-ignore`, `# type: ignore`, `#[allow(...)]`, `//nolint` |
-| New external dependency *(AI smell)* | `+25` | Added to `Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml` |
-| Scope creep *(AI smell)* | `+20` | Disconnected from main connected component of PR import graph |
-| Logic buried in refactor *(AI smell)* | `+20` | Git rename (`-M`) with `< 95%` similarity |
-| Deleted tests *(AI smell)* | `+20` | Net-negative test diff without matching source deletion |
+| Silent error / type bypass (AI smell) | `+25` | Empty catch/except/rescue/`if err != nil`, `.unwrap()`/`.expect()`, `@ts-ignore`, `# type: ignore`, `#[allow(...)]`, `//nolint`, `@SuppressWarnings`, `NOLINT`, `# rubocop:disable` |
+| New external dependency (AI smell) | `+25` | Added to any supported manifest |
+| Scope creep (AI smell) | `+20` | Non-test source file disconnected from the PR's main dependency component |
+| Logic buried in refactor (AI smell) | `+20` | Git rename (`-M`) with `< 95%` similarity |
+| Deleted tests (AI smell) | `+20` | Net-negative test diff without matching source deletion |
+| Control-flow spike | `+15` | `15+` branching AST nodes added in a non-test file |
 
-Default tiers: **Read Closely** (`≥ 50`), **Skim** (`20–49`), **Probably Safe** (`< 20`).
+Default tiers are Read Closely (`≥ 50`), Skim (`20–49`), and Probably Safe (`< 20`). Policy flags (`--fail-on-secrets`, `--fail-on-smells`, `--max-risk <N>`) exit with code `2` after still printing or posting the report.
 
----
+## Output formats
+
+- `terminal`: ANSI-colored reading order (`--color auto|always|never`), review time estimate, and `CODEOWNERS` reviewers.
+- `markdown`: PR comment with invisible upsert marker, Mermaid change-propagation map, spotlight files, and collapsed `<details>` sections.
+- `json`: full structured `AnalysisReport`.
+- `html`: single-file interactive report with tier/AI-smell filters and embedded Mermaid rendering.
+- `sarif`: SARIF 2.1.0 for GitHub Code Scanning and compatible tools.
 
 ## Configuration (`.riskmap.toml`)
 
@@ -203,12 +216,15 @@ skim = 20
 [graph]
 fold_threshold = 12
 max_nodes = 12
+
+[policy]
+fail_on_secrets = true
+fail_on_smells = false
+# max_risk_score = 120
+
+[llm]
+# Opt-in only via --summarize
+# provider = "openai"
+# model = "gpt-4o-mini"
+max_diff_bytes = 16384
 ```
-
----
-
-## Post-MVP Roadmap (v0.2+)
-
-- Optional BYO-key LLM summary (`--summarize`) scoped strictly to `Read Closely` files
-- `riskmap init` to scaffold `.riskmap.toml` and `.github/workflows/riskmap.yml`
-- Additional grammars (Java, C++, Ruby) and GitHub Check Run annotations

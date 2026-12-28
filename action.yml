@@ -1,16 +1,16 @@
 name: "RiskMap PR Triage"
-description: "Turn large pull requests into a guided reading order, change-propagation Mermaid map, and explainable risk & AI-smell triage."
+description: "Turn large pull requests into a guided reading order, change-propagation Mermaid map, explainable risk & AI-smell triage, and Check Run annotations."
 branding:
   icon: "map"
-  color: "rose"
+  color: "red"
 
 inputs:
   github-token:
-    description: "GitHub token with pull-requests: write permission"
+    description: "GitHub token with pull-requests: write (and checks: write for check-run annotations)"
     required: true
     default: ${{ github.token }}
   version:
-    description: "RiskMap release version tag (e.g. v0.1.0 or latest)"
+    description: "RiskMap release version tag (e.g. v1.0.0 or latest)"
     required: false
     default: "latest"
   base:
@@ -23,6 +23,34 @@ inputs:
     default: ""
   config:
     description: "Optional path to .riskmap.toml"
+    required: false
+    default: ""
+  check-run:
+    description: "Post a GitHub Check Run with inline line annotations"
+    required: false
+    default: "false"
+  summarize:
+    description: "Opt-in BYO-key LLM summary scoped strictly to Read Closely files"
+    required: false
+    default: "false"
+  llm-provider:
+    description: "LLM provider override (openai | anthropic | gemini)"
+    required: false
+    default: ""
+  llm-model:
+    description: "LLM model override"
+    required: false
+    default: ""
+  fail-on-secrets:
+    description: "Fail the check if hardcoded secrets are detected"
+    required: false
+    default: "false"
+  fail-on-smells:
+    description: "Fail the check if any AI smells are flagged"
+    required: false
+    default: "false"
+  max-risk:
+    description: "Fail the check if any file score exceeds this threshold"
     required: false
     default: ""
 
@@ -43,7 +71,7 @@ runs:
           *) echo "Unsupported platform: ${OS}-${ARCH}" >&2; exit 1 ;;
         esac
 
-        REPO="${GITHUB_ACTION_REPOSITORY:-riskmap/riskmap}"
+        REPO="${GITHUB_ACTION_REPOSITORY:-omrajput14/readfirst}"
         VER="${{ inputs.version }}"
         if [ "$VER" = "latest" ]; then
           URL="https://github.com/${REPO}/releases/latest/download/riskmap-${TARGET}.tar.gz"
@@ -57,7 +85,7 @@ runs:
         chmod +x "$BIN"
         echo "RISKMAP_BIN=$BIN" >> "$GITHUB_ENV"
 
-    - name: Run RiskMap triage & upsert PR comment
+    - name: Run RiskMap triage
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -79,8 +107,13 @@ runs:
           --base "$BASE"
           --head "$HEAD"
         )
-        if [ -n "${{ inputs.config }}" ]; then
-          ARGS+=(--config "${{ inputs.config }}")
-        fi
+        [ -n "${{ inputs.config }}" ] && ARGS+=(--config "${{ inputs.config }}")
+        [ "${{ inputs.check-run }}" = "true" ] && ARGS+=(--check-run --head-sha "$HEAD")
+        [ "${{ inputs.summarize }}" = "true" ] && ARGS+=(--summarize)
+        [ -n "${{ inputs.llm-provider }}" ] && ARGS+=(--llm-provider "${{ inputs.llm-provider }}")
+        [ -n "${{ inputs.llm-model }}" ] && ARGS+=(--llm-model "${{ inputs.llm-model }}")
+        [ "${{ inputs.fail-on-secrets }}" = "true" ] && ARGS+=(--fail-on-secrets)
+        [ "${{ inputs.fail-on-smells }}" = "true" ] && ARGS+=(--fail-on-smells)
+        [ -n "${{ inputs.max-risk }}" ] && ARGS+=(--max-risk "${{ inputs.max-risk }}")
 
         "$RISKMAP_BIN" "${ARGS[@]}"

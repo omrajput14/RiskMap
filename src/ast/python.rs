@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser, Tree};
 
 use super::{
-    node_intersects_added, node_text, slice_before_body, ExportedSymbol, FileAstAnalysis,
-    SmellFinding,
+    count_added_branches, node_intersects_added, node_text, slice_before_body, ExportedSymbol,
+    FileAstAnalysis, SmellFinding,
 };
 
 fn parse(source: &str) -> Option<Tree> {
@@ -24,11 +24,7 @@ pub fn extract_imports(source: &str) -> Vec<String> {
     imports
 }
 
-pub fn analyze(
-    source: &str,
-    added_lines: &HashSet<usize>,
-    is_test_file: bool,
-) -> FileAstAnalysis {
+pub fn analyze(source: &str, added_lines: &HashSet<usize>, is_test_file: bool) -> FileAstAnalysis {
     let Some(tree) = parse(source) else {
         return FileAstAnalysis::default();
     };
@@ -46,10 +42,13 @@ pub fn analyze(
         walk_smells(root, bytes, added_lines, is_test_file, &mut smells);
     }
 
+    let added_branch_count = count_added_branches(root, bytes, added_lines);
+
     FileAstAnalysis {
         imports,
         exports,
         smells,
+        added_branch_count,
     }
 }
 
@@ -209,7 +208,10 @@ def process_payment(amount: float) -> bool:
         assert!(res.imports.contains(&"os".to_string()));
         assert_eq!(res.exports.len(), 1);
         assert_eq!(res.exports[0].name, "process_payment");
-        assert!(res.smells.iter().any(|s| s.description.contains("type: ignore")));
+        assert!(res
+            .smells
+            .iter()
+            .any(|s| s.description.contains("type: ignore")));
         assert!(res.smells.iter().any(|s| s.description.contains("except")));
     }
 }

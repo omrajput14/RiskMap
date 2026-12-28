@@ -26,7 +26,9 @@ pub fn build_module_graph(
     let active_set: HashSet<&str> = active.iter().map(|f| f.path.as_str()).collect();
     let prop_edges: Vec<(&str, &str)> = import_edges
         .iter()
-        .filter(|(imp, tgt)| active_set.contains(imp.as_str()) && active_set.contains(tgt.as_str()) && imp != tgt)
+        .filter(|(imp, tgt)| {
+            active_set.contains(imp.as_str()) && active_set.contains(tgt.as_str()) && imp != tgt
+        })
         .map(|(imp, tgt)| (tgt.as_str(), imp.as_str()))
         .collect();
 
@@ -71,7 +73,8 @@ pub fn build_module_graph(
             connected.insert(u.clone());
             connected.insert(v.clone());
         }
-        agg_nodes.retain(|k, v| connected.contains(k) || v.tier == RiskTier::ReadClosely || v.is_origin);
+        agg_nodes
+            .retain(|k, v| connected.contains(k) || v.tier == RiskTier::ReadClosely || v.is_origin);
         agg_edges.retain(|(u, v), _| agg_nodes.contains_key(u) && agg_nodes.contains_key(v));
     }
 
@@ -122,7 +125,12 @@ pub fn build_module_graph(
             nb.is_origin
                 .cmp(&na.is_origin)
                 .then_with(|| nb.max_risk_score.cmp(&na.max_risk_score))
-                .then_with(|| deg.get(b).copied().unwrap_or(0).cmp(&deg.get(a).copied().unwrap_or(0)))
+                .then_with(|| {
+                    deg.get(b)
+                        .copied()
+                        .unwrap_or(0)
+                        .cmp(&deg.get(a).copied().unwrap_or(0))
+                })
                 .then_with(|| nb.file_count.cmp(&na.file_count))
                 .then_with(|| a.cmp(b))
         });
@@ -155,8 +163,16 @@ pub fn build_module_graph(
 
             agg_nodes.retain(|k, _| kept.contains(k));
             for ((u, v), w) in agg_edges {
-                let nu = if kept.contains(&u) { u } else { overflow_key.clone() };
-                let nv = if kept.contains(&v) { v } else { overflow_key.clone() };
+                let nu = if kept.contains(&u) {
+                    u
+                } else {
+                    overflow_key.clone()
+                };
+                let nv = if kept.contains(&v) {
+                    v
+                } else {
+                    overflow_key.clone()
+                };
                 if nu != nv {
                     *remapped_edges.entry((nu, nv)).or_default() += w;
                 }
@@ -232,10 +248,16 @@ pub fn render_mermaid(graph: &ModuleGraph) -> String {
         }
     }
 
-    lines.push("  classDef readClosely fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#881337".into());
-    lines.push("  classDef skim fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f".into());
+    lines.push(
+        "  classDef readClosely fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#881337".into(),
+    );
+    lines.push(
+        "  classDef skim fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f".into(),
+    );
     lines.push("  classDef safe fill:#ecfdf5,stroke:#10b981,stroke-width:1px,color:#065f46".into());
-    lines.push("  classDef overflow fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:5 5,color:#4b5563".into());
+    lines.push(
+        "  classDef overflow fill:#f3f4f6,stroke:#9ca3af,stroke-dasharray:5 5,color:#4b5563".into(),
+    );
 
     let mut rc = Vec::new();
     let mut sk = Vec::new();
@@ -274,7 +296,10 @@ fn aggregate(
     files: &[&FileRisk],
     edges: &[(&str, &str)],
     group_map: &HashMap<&str, String>,
-) -> (BTreeMap<String, ModuleNode>, BTreeMap<(String, String), usize>) {
+) -> (
+    BTreeMap<String, ModuleNode>,
+    BTreeMap<(String, String), usize>,
+) {
     let mut nodes: BTreeMap<String, ModuleNode> = BTreeMap::new();
     for f in files {
         let key = group_map
@@ -390,6 +415,9 @@ mod tests {
             fan_in: 0,
             fan_out: 0,
             signals,
+            annotations: vec![],
+            owners: vec![],
+            estimated_review_minutes: 1.0,
             is_test: false,
             is_origin_contract: origin,
             reading_step: ReadingStepKind::CoreLogic,
@@ -404,7 +432,12 @@ mod tests {
         for m in 0..16 {
             for f in 0..5 {
                 let path = format!("src/mod_{m:02}/sub_{m:02}/file_{f}.rs");
-                files.push(make_file(&path, if m == 0 { 65 } else { 25 }, m == 0, m == 1));
+                files.push(make_file(
+                    &path,
+                    if m == 0 { 65 } else { 25 },
+                    m == 0,
+                    m == 1,
+                ));
             }
             if m > 0 {
                 // Depend on mod_00 (origin)
